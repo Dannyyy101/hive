@@ -2958,6 +2958,7 @@ dependencies = [
 name = "hive"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "futures",
  "gpui",
  "notify",
