@@ -3,7 +3,7 @@
 //!
 //! The Typst preview (`crates/typst-gpui`) has its own few status texts.
 
-use std::{fmt::Display, path::Path};
+use std::{fmt::Display, path::Path, time::Duration};
 
 /// How modifier keys are written in hints.
 const PRIMARY: &str = if cfg!(target_os = "macos") {
@@ -27,9 +27,31 @@ pub const SETTINGS: &str = "Settings";
 pub const COMING_SOON: &str = "Coming soon";
 pub const PLACEHOLDER_HINT: &str = "Coming soon – Esc goes back to the comb.";
 
-/// Badge and live view of the notes: files with unsaved changes.
+/// Live view of the notes: files with unsaved changes.
 pub fn unsaved_count(count: usize) -> String {
     format!("{count} unsaved")
+}
+
+/// Live view of the notes while no note is open.
+pub fn open_note_hint() -> String {
+    format!("{PRIMARY}P opens a note")
+}
+
+/// When the note in the live view last changed.
+pub fn edited_ago(elapsed: Duration) -> String {
+    let minutes = elapsed.as_secs() / 60;
+    let (hours, days) = (minutes / 60, minutes / (60 * 24));
+    if minutes == 0 {
+        "edited just now".to_string()
+    } else if hours == 0 {
+        format!("edited {minutes} min ago")
+    } else if days == 0 {
+        format!("edited {hours} h ago")
+    } else if days == 1 {
+        "edited yesterday".to_string()
+    } else {
+        format!("edited {days} days ago")
+    }
 }
 
 // --- Editor screen -------------------------------------------------------------
@@ -189,4 +211,19 @@ pub fn removed_on_disk(path: impl Display) -> String {
 
 pub fn watch_failed(error: impl Display) -> String {
     format!("Changes on disk will not be noticed: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_ago_rounds_down_to_the_largest_unit() {
+        let ago = |secs| edited_ago(Duration::from_secs(secs));
+        assert_eq!(ago(30), "edited just now");
+        assert_eq!(ago(5 * 60 + 59), "edited 5 min ago");
+        assert_eq!(ago(2 * 3600 + 10), "edited 2 h ago");
+        assert_eq!(ago(30 * 3600), "edited yesterday");
+        assert_eq!(ago(3 * 86400), "edited 3 days ago");
+    }
 }

@@ -1,9 +1,9 @@
-//! Stand-in for a module that doesn't exist yet: it has a cell, a name and
-//! an icon, and opens to a page saying it is coming.
+//! Stand-in for a module that doesn't exist yet: it has a tile, a name and
+//! an icon, and opens to a page saying it is coming. The comb dims it.
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString,
-    Window, div, prelude::*, rgb,
+    Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -14,18 +14,25 @@ use crate::{
 pub struct Placeholder {
     name: SharedString,
     icon: Icon,
+    /// The color the module will have once it's built.
+    tint: u32,
     page: Entity<Page>,
 }
 
 impl Placeholder {
-    pub fn new(name: impl Into<SharedString>, icon: Icon, cx: &mut App) -> Self {
+    pub fn new(name: impl Into<SharedString>, icon: Icon, tint: u32, cx: &mut App) -> Self {
         let name = name.into();
         let page = cx.new(|cx| Page {
             name: name.clone(),
             icon,
             focus_handle: cx.focus_handle(),
         });
-        Self { name, icon, page }
+        Self {
+            name,
+            icon,
+            tint,
+            page,
+        }
     }
 }
 
@@ -38,11 +45,20 @@ impl Module for Placeholder {
         self.icon
     }
 
+    fn tint(&self) -> u32 {
+        self.tint
+    }
+
+    fn is_placeholder(&self) -> bool {
+        true
+    }
+
     fn summary(&self, size: CellSize, _: &App) -> AnyElement {
         match size {
-            CellSize::Small => module::small(self.icon, None),
+            CellSize::Small => module::small(self.icon, theme::TEXT_MUTED, None),
             CellSize::Medium | CellSize::Large => module::medium(
                 self.icon,
+                theme::TEXT_MUTED,
                 self.name.clone(),
                 Some(ui_text::COMING_SOON.into()),
             ),
@@ -84,7 +100,7 @@ impl Render for Page {
                     .items_center()
                     .justify_center()
                     .gap_2()
-                    .child(div().text_3xl().child(self.icon.glyph()))
+                    .child(self.icon.render(px(40.), theme::TEXT_MUTED))
                     .child(div().text_xl().child(self.name.clone()))
                     .child(
                         div()

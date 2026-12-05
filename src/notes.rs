@@ -4,11 +4,14 @@
 //! The window around it ([`crate::app::Hive`]) owns the palette and the
 //! notice bar; this module asks for them through [`NotesEvent`].
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Render, SharedString,
-    Subscription, Window, div, prelude::*, rgb,
+    Subscription, Window, div, prelude::*, px, rgb,
 };
 
 use typst_gpui::Preview;
@@ -48,6 +51,11 @@ pub struct Notes {
     /// File whose next save may overwrite changes made outside of Hive:
     /// the user was warned once and saved again.
     confirm_overwrite: Option<RelPath>,
+    /// Document and revision the editor showed last time we looked, to
+    /// tell edits from switching documents.
+    seen: Option<(Option<RelPath>, u64)>,
+    /// When the open document's text last changed, for the live view.
+    edited: Option<SystemTime>,
     /// Reports changes on disk; `None` until [`Notes::watch`] succeeded.
     watcher: Option<Watcher>,
     _subscriptions: Vec<Subscription>,
@@ -66,6 +74,7 @@ impl Notes {
             // The header shows the file name and unsaved state; the preview
             // follows the text.
             cx.observe(&editor, |this, _, cx| {
+                this.track_edits(cx);
                 this.sync_preview(cx);
                 cx.notify();
             }),
@@ -76,6 +85,8 @@ impl Notes {
             preview,
             previewed: None,
             confirm_overwrite: None,
+            seen: None,
+            edited: None,
             watcher: None,
             _subscriptions: subscriptions,
         }
@@ -331,6 +342,23 @@ impl Notes {
 
     // --- Summary in the comb -------------------------------------------------
 
+    /// Notes when the open document's text changed: right now if it was
+    /// edited, otherwise when its file was last written.
+    fn track_edits(&mut self, cx: &mut Context<Self>) {
+        let document = self.editor.read(cx).document();
+        let seen = (document.path.clone(), document.buffer.revision());
+        match &self.seen {
+            Some((path, revision)) if *path == seen.0 => {
+                if *revision != seen.1 {
+                    self.edited = Some(SystemTime::now());
+                }
+            }
+            // Another document.
+            _ => self.edited = document.disk_version,
+        }
+        self.seen = Some(seen);
+    }
+
     /// Name of the open document, without folders.
     fn title(&self, cx: &App) -> String {
         let document = self.editor.read(cx).document();
@@ -343,74 +371,106 @@ impl Notes {
         )
     }
 
-    /// The live view for the hub: name of the open document and its first
-    /// lines.
+    /// The live view for the hub: the open note's name, when it was last
+    /// edited and its first lines, centered like everything in the comb.
     fn live_view(&self, cx: &App) -> AnyElement {
         let document = self.editor.read(cx).document();
+        let icon = Icon::Notes.render(px(28.), theme::TINT_NOTES);
+        if document.path.is_none() && document.buffer.text().is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(icon)
+                .child(div().text_base().child(ui_text::NOTES))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(ui_text::open_note_hint()),
+                )
+                .into_any_element();
+        }
+
         let dirty = document.buffer.is_dirty();
         let lines: Vec<String> = document
             .buffer
             .text()
             .lines()
-            .map(str::trim_end)
-            .filter(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
             .take(PREVIEW_LINES)
             .map(str::to_string)
             .collect();
+        let mut status: Vec<String> = Vec::new();
+        if let Some(elapsed) = self.edited.and_then(|time| time.elapsed().ok()) {
+            status.push(ui_text::edited_ago(elapsed));
+        }
         let unsaved = self.unsaved_documents(cx).len();
+        if unsaved > 0 {
+            status.push(ui_text::unsaved_count(unsaved));
+        }
 
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .size_full()
-            .justify_center()
-            .text_xs()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(icon)
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap_1p5()
-                    .text_sm()
-                    .child(Icon::Notes.glyph())
-                    .child(ui_text::NOTES)
-                    .when(unsaved > 0, |row| {
-                        row.child(
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .max_w_full()
+                            .child(div().min_w_0().text_base().truncate().child(self.title(cx)))
+                            .when(dirty, |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .size_1p5()
+                                        .rounded_full()
+                                        .bg(rgb(theme::TINT_NOTES)),
+                                )
+                            }),
+                    )
+                    .when(!status.is_empty(), |this| {
+                        this.child(
                             div()
-                                .ml_auto()
+                                .max_w_full()
                                 .text_xs()
-                                .text_color(rgb(theme::ACCENT))
-                                .whitespace_nowrap()
-                                .child(ui_text::unsaved_count(unsaved)),
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .truncate()
+                                .child(status.join(" · ")),
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child(div().min_w_0().truncate().child(self.title(cx)))
-                    .when(dirty, |row| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .size_1p5()
-                                .rounded_full()
-                                .bg(rgb(theme::ACCENT)),
-                        )
-                    }),
-            )
-            .children(lines.into_iter().map(|line| {
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .opacity(0.7)
-                    .child(line)
-            }))
+            .when(!lines.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .w_full()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .opacity(0.75)
+                        .children(
+                            lines
+                                .into_iter()
+                                .map(|line| div().max_w_full().truncate().child(line)),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }
@@ -424,17 +484,24 @@ impl Module for Entity<Notes> {
         Icon::Notes
     }
 
+    fn tint(&self) -> u32 {
+        theme::TINT_NOTES
+    }
+
     fn summary(&self, size: CellSize, cx: &App) -> AnyElement {
         let notes = self.read(cx);
         match size {
             CellSize::Small => {
                 let unsaved = notes.unsaved_documents(cx).len();
                 let badge = (unsaved > 0).then(|| unsaved.to_string().into());
-                module::small(Icon::Notes, badge)
+                module::small(self.icon(), self.tint(), badge)
             }
-            CellSize::Medium => {
-                module::medium(Icon::Notes, self.name(), Some(notes.title(cx).into()))
-            }
+            CellSize::Medium => module::medium(
+                self.icon(),
+                self.tint(),
+                self.name(),
+                Some(notes.title(cx).into()),
+            ),
             CellSize::Large => notes.live_view(cx),
         }
     }

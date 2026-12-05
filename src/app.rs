@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::{
     comb::{Comb, CombEvent},
-    honeycomb::HUB_INDEX,
+    honeycomb::{HUB, HUB_DOWN, HUB_DOWN_LEFT, HUB_DOWN_RIGHT, Tile},
     module::{BackToComb, Icon, Module},
     notes::{Notes, NotesEvent},
     palette::{Mode, Palette, PaletteEvent},
@@ -69,24 +69,40 @@ impl Hive {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let notes = cx.new(|cx| Notes::new(root, window, cx));
 
-        // Which module lives in which cell; settings (#16) will make this
-        // configurable.
-        let modules: Vec<(usize, Rc<dyn Module>)> = vec![
-            (HUB_INDEX, Rc::new(notes.clone())),
+        // Which module lives in which tile; settings (#16) will make this
+        // configurable. Modules still to come stay below the hub, out of
+        // the way, until they work.
+        let modules: Vec<(Tile, Rc<dyn Module>)> = vec![
+            (HUB, Rc::new(notes.clone())),
             (
-                1,
-                Rc::new(Placeholder::new(ui_text::CALENDAR, Icon::Calendar, cx)),
+                HUB_DOWN_LEFT,
+                Rc::new(Placeholder::new(
+                    ui_text::GITHUB,
+                    Icon::GitHub,
+                    theme::TINT_GITHUB,
+                    cx,
+                )),
             ),
             (
-                2,
-                Rc::new(Placeholder::new(ui_text::GITHUB, Icon::GitHub, cx)),
+                HUB_DOWN,
+                Rc::new(Placeholder::new(
+                    ui_text::SETTINGS,
+                    Icon::Settings,
+                    theme::TINT_SETTINGS,
+                    cx,
+                )),
             ),
             (
-                5,
-                Rc::new(Placeholder::new(ui_text::SETTINGS, Icon::Settings, cx)),
+                HUB_DOWN_RIGHT,
+                Rc::new(Placeholder::new(
+                    ui_text::CALENDAR,
+                    Icon::Calendar,
+                    theme::TINT_CALENDAR,
+                    cx,
+                )),
             ),
         ];
-        let comb = cx.new(|_| Comb::new(modules));
+        let comb = cx.new(|cx| Comb::new(modules, cx));
 
         let subscriptions = vec![
             cx.subscribe_in(&comb, window, |this, _, event, window, cx| match event {
@@ -378,7 +394,7 @@ mod tests {
     fn escape_leaves_a_placeholder_for_the_comb(cx: &mut TestAppContext) {
         let (hive, cx) = hive(cx);
         hive.update_in(cx, |hive, window, cx| {
-            let module = Rc::new(Placeholder::new("Test", Icon::Calendar, cx));
+            let module = Rc::new(Placeholder::new("Test", Icon::Calendar, 0, cx));
             hive.open_module(module, window, cx);
         });
         cx.run_until_parked();
