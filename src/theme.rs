@@ -25,9 +25,9 @@ pub const MATCH: u32 = (TEXT_MUTED << 8) | 0x38;
 /// Behind the find match Enter goes to next, while it isn't selected.
 pub const MATCH_ACTIVE: u32 = (ACCENT << 8) | 0x28;
 
-/// Comb tiles holding a module: a step lighter than the background, so
-/// they stand apart from the decorative grid around them.
-pub const TILE: u32 = 0x1c1f26;
+/// Comb tiles holding a module: a small step lighter than the background,
+/// enough to stand apart from the decorative grid around them.
+pub const TILE: u32 = 0x1a1c24;
 pub const TILE_BORDER: u32 = 0x363a4a;
 
 // Each module's own color, for its icon and its tile's tint and glow.

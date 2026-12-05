@@ -93,7 +93,7 @@ impl CellSize {
     fn min_room(self) -> Size<Pixels> {
         let (width, height) = match self {
             CellSize::Small => (24., 24.),
-            CellSize::Medium => (72., 56.),
+            CellSize::Medium => (66., 53.),
             CellSize::Large => (180., 140.),
         };
         Size::new(px(width), px(height))
@@ -114,7 +114,7 @@ impl CellSize {
 }
 
 /// Size of the icon in small and medium tiles.
-const ICON: Pixels = px(20.);
+const ICON: Pixels = px(18.);
 
 /// The small presentation: the icon in `color`, with `badge` (e.g. a
 /// count) at its upper right.
@@ -153,7 +153,7 @@ pub fn medium(
         .flex()
         .flex_col()
         .items_center()
-        .gap_1()
+        .gap_0p5()
         .max_w_full()
         .child(icon.render(ICON, color))
         .child(

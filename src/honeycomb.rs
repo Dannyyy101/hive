@@ -23,7 +23,10 @@ pub const GAP: Pixels = px(10.);
 /// radius; its width follows from the hexagon at that height.
 const CONTENT_HEIGHT: f32 = 1.1;
 /// Kept free between a tile's content and its outline.
-const CONTENT_PADDING: f32 = 4.;
+const CONTENT_PADDING: f32 = 3.;
+/// Share of the available space the hub and its satellites take up; the
+/// rest shows more of the decoration around them.
+const FILL: f32 = 0.85;
 
 /// A hexagonal tile on the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,8 +130,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Fits the hub and its satellites into `bounds`, centered, leaving at
-    /// least `padding` free on every side. Decoration may reach beyond.
+    /// Fits the hub and its satellites into `bounds`, centered, scaled down
+    /// by [`FILL`] and leaving at least `padding` free on every side.
+    /// Decoration may reach beyond.
     pub fn fit(bounds: Bounds<Pixels>, padding: Pixels) -> Self {
         let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
         let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
@@ -143,7 +147,7 @@ impl Layout {
         let padding = f32::from(padding);
         let width = (f32::from(bounds.size.width) - 2.0 * padding).max(1.0);
         let height = (f32::from(bounds.size.height) - 2.0 * padding).max(1.0);
-        let scale = (width / (max_x - min_x)).min(height / (max_y - min_y));
+        let scale = FILL * (width / (max_x - min_x)).min(height / (max_y - min_y));
 
         let center = bounds.center();
         let mid = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);

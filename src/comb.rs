@@ -172,15 +172,15 @@ fn paint_tile(
     }
 }
 
-/// A tile holding a working module: lighter than the background, washed
-/// with the module's tint, glowing in it when hovered.
+/// A tile holding a working module: a little lighter than the background,
+/// with a trace of the module's tint, glowing in it when hovered.
 fn paint_module_tile(layout: &Layout, tile: Tile, tint: u32, hovered: bool, window: &mut Window) {
     if hovered {
         // The fill painted next covers the inner half.
         paint_tile(layout, tile, Some(GLOW), faded(tint, 0.25), window);
     }
     paint_tile(layout, tile, None, rgb(theme::TILE).into(), window);
-    let wash = faded(tint, if hovered { 0.1 } else { 0.04 });
+    let wash = faded(tint, if hovered { 0.06 } else { 0.015 });
     paint_tile(layout, tile, None, wash, window);
     let outline = rgb(if hovered { tint } else { theme::TILE_BORDER });
     paint_tile(layout, tile, Some(STROKE), outline.into(), window);
