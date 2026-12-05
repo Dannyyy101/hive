@@ -1,0 +1,54 @@
+# Hive
+
+Desktop app in Rust, built on [GPUI](https://www.gpui.rs/) — the UI framework
+Zed is written in.
+
+## Requirements
+
+- Latest stable Rust (GPUI is pre-1.0 and tracks stable; `rust-toolchain.toml`
+  pins the `stable` channel). Built against 1.100.1.
+- Windows: no extra system dependencies. Windowing goes through Win32, text
+  through DirectWrite.
+
+## Run
+
+```sh
+cargo run
+```
+
+Hive works on a folder: the first argument, or the directory it was started
+from (`cargo run -- path/to/folder`).
+
+| Shortcut           | Action                                              |
+| ------------------ | --------------------------------------------------- |
+| `Ctrl+P`           | Find and open a file                                |
+| `Ctrl+Shift+P`     | Commands: create, delete, save file                 |
+| `Ctrl+S`           | Save (asks for a path if the text is untitled)      |
+| `Esc`              | Close the palette / leave the editor                |
+
+On macOS it's `Cmd` instead of `Ctrl`.
+
+Opening a `.typ` file shows a live preview to the right of the editor; it
+compiles the unsaved text, so changes appear while typing.
+
+First build pulls in the whole GPUI tree and takes a while; later builds are
+incremental.
+
+## Layout
+
+| Path            | Contents                                           |
+| --------------- | -------------------------------------------------- |
+| `src/main.rs`   | `Application` setup, opens the window              |
+| `src/app.rs`    | `Hive` root view: the comb and the screens it opens |
+| `src/editor.rs` | Multi-line text editor (wrapping, selection, IME)  |
+| `src/honeycomb.rs` | Cell layout, scaling and hit testing            |
+| `src/palette.rs` | Command palette (file finder, commands)          |
+| `src/workspace.rs` | File listing, fuzzy matching, path checks       |
+| `src/text.rs`   | UTF-8 ↔ UTF-16 offset conversion                   |
+| `src/theme.rs`  | Color palette                                      |
+| `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
+| `docs/`         | Design notes (e.g. Typst compile/watch integration) |
+
+GPUI notes: UI is a tree of `div()` elements styled with a Tailwind-like API.
+State lives in entities (`cx.new`), and a view is an entity implementing
+`Render`. After mutating state, call `cx.notify()` to request a re-render.

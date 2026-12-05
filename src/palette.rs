@@ -1,0 +1,507 @@
+//! The command palette: a search field over a list, opened with
+//! Ctrl+P (files) or Ctrl+Shift+P (commands).
+//!
+//! The palette only decides *what* the user wants and reports it as a
+//! [`PaletteEvent`]; the root view does the actual file work.
+
+use std::{ops::Range, path::PathBuf};
+
+use gpui::{
+    App, Bounds, ClickEvent, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, KeyBinding, MouseButton, Pixels, SharedString, UTF16Selection, Window,
+    actions, canvas, div, prelude::*, px, rgb,
+};
+use unicode_segmentation::UnicodeSegmentation as _;
+
+use crate::{text, theme, workspace};
+
+actions!(
+    palette,
+    [Dismiss, Confirm, SelectPrevious, SelectNext, DeleteBack]
+);
+
+const KEY_CONTEXT: &str = "Palette";
+
+/// Rows shown at once; the list scrolls to keep the selection inside.
+const VISIBLE_ROWS: usize = 12;
+
+const SHORTCUT_PREFIX: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
+
+pub fn bind_keys(cx: &mut App) {
+    let ctx = Some(KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("escape", Dismiss, ctx),
+        KeyBinding::new("enter", Confirm, ctx),
+        KeyBinding::new("up", SelectPrevious, ctx),
+        KeyBinding::new("down", SelectNext, ctx),
+        KeyBinding::new("backspace", DeleteBack, ctx),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Create,
+    Delete,
+    Save,
+}
+
+impl Command {
+    const ALL: [Command; 3] = [Command::Create, Command::Delete, Command::Save];
+
+    fn label(self) -> &'static str {
+        match self {
+            Command::Create => "File: Create File",
+            Command::Delete => "File: Delete File",
+            Command::Save => "File: Save",
+        }
+    }
+
+    fn shortcut(self) -> Option<String> {
+        match self {
+            Command::Save => Some(format!("{SHORTCUT_PREFIX}S")),
+            _ => None,
+        }
+    }
+}
+
+/// What the palette is currently asking for.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Mode {
+    /// Search a file to open.
+    Files,
+    /// Search a command to run.
+    Commands,
+    /// Type the path of a new file.
+    CreateFile,
+    /// Type the path to save an untitled buffer to.
+    SaveAs,
+    /// Search a file to delete.
+    PickDelete,
+    /// Last chance before deleting the given file.
+    ConfirmDelete(String),
+}
+
+pub enum PaletteEvent {
+    Dismiss,
+    Open(String),
+    Create(String),
+    SaveAs(String),
+    Save,
+    Delete(String),
+}
+
+enum Item {
+    File(String),
+    Command(Command),
+}
+
+pub struct Palette {
+    focus_handle: FocusHandle,
+    root: PathBuf,
+    mode: Mode,
+    /// Workspace files, loaded the first time a file list is needed.
+    files: Option<Vec<String>>,
+    /// The search field. The cursor always sits at its end.
+    query: String,
+    /// Text being composed by an IME; always a suffix of `query`.
+    marked: Option<Range<usize>>,
+    items: Vec<Item>,
+    selected: usize,
+    /// First visible row.
+    scroll: usize,
+}
+
+impl EventEmitter<PaletteEvent> for Palette {}
+
+impl Focusable for Palette {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Palette {
+    pub fn new(mode: Mode, root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let mut palette = Self {
+            focus_handle: cx.focus_handle(),
+            root,
+            mode: Mode::Files,
+            files: None,
+            query: String::new(),
+            marked: None,
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+        };
+        palette.set_mode(mode, cx);
+        palette
+    }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if matches!(mode, Mode::Files | Mode::PickDelete) && self.files.is_none() {
+            self.files = Some(workspace::list_files(&self.root));
+        }
+        self.mode = mode;
+        self.query.clear();
+        self.marked = None;
+        self.update_items(cx);
+    }
+
+    fn update_items(&mut self, cx: &mut Context<Self>) {
+        self.items = match self.mode {
+            Mode::Files | Mode::PickDelete => {
+                let files = self.files.as_deref().unwrap_or_default();
+                workspace::fuzzy_filter(files, &self.query)
+                    .into_iter()
+                    .map(|file| Item::File(file.to_string()))
+                    .collect()
+            }
+            Mode::Commands => {
+                let mut commands: Vec<(i64, Command)> = Command::ALL
+                    .into_iter()
+                    .filter_map(|c| workspace::fuzzy_score(c.label(), &self.query).map(|s| (s, c)))
+                    .collect();
+                // Keep the declared order unless the query says otherwise.
+                if !self.query.trim().is_empty() {
+                    commands.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+                }
+                commands
+                    .into_iter()
+                    .map(|(_, c)| Item::Command(c))
+                    .collect()
+            }
+            Mode::CreateFile | Mode::SaveAs | Mode::ConfirmDelete(_) => Vec::new(),
+        };
+        self.selected = 0;
+        self.scroll = 0;
+        cx.notify();
+    }
+
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = index.min(self.items.len() - 1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + VISIBLE_ROWS {
+            self.scroll = self.selected + 1 - VISIBLE_ROWS;
+        }
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PaletteEvent::Dismiss);
+    }
+
+    fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
+        let len = self.items.len().max(1);
+        self.select((self.selected + len - 1) % len, cx);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        let len = self.items.len().max(1);
+        self.select((self.selected + 1) % len, cx);
+    }
+
+    fn delete_back(&mut self, _: &DeleteBack, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((index, _)) = self.query.grapheme_indices(true).next_back() {
+            self.query.truncate(index);
+            self.marked = None;
+            self.update_items(cx);
+        }
+    }
+
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_selected(cx);
+    }
+
+    fn confirm_selected(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.trim().to_string();
+        match self.mode.clone() {
+            Mode::Files | Mode::PickDelete | Mode::Commands => {
+                let Some(item) = self.items.get(self.selected) else {
+                    return;
+                };
+                match (item, &self.mode) {
+                    (Item::File(path), Mode::PickDelete) => {
+                        let path = path.clone();
+                        self.set_mode(Mode::ConfirmDelete(path), cx);
+                    }
+                    (Item::File(path), _) => cx.emit(PaletteEvent::Open(path.clone())),
+                    (Item::Command(Command::Create), _) => self.set_mode(Mode::CreateFile, cx),
+                    (Item::Command(Command::Delete), _) => self.set_mode(Mode::PickDelete, cx),
+                    (Item::Command(Command::Save), _) => cx.emit(PaletteEvent::Save),
+                }
+            }
+            Mode::CreateFile if !query.is_empty() => cx.emit(PaletteEvent::Create(query)),
+            Mode::SaveAs if !query.is_empty() => cx.emit(PaletteEvent::SaveAs(query)),
+            Mode::ConfirmDelete(path) => cx.emit(PaletteEvent::Delete(path)),
+            Mode::CreateFile | Mode::SaveAs => {}
+        }
+    }
+
+    fn placeholder(&self) -> &'static str {
+        match self.mode {
+            Mode::Files => "Datei suchen …",
+            Mode::Commands => "Befehl suchen …",
+            Mode::CreateFile => "Pfad der neuen Datei, z. B. notizen/idee.typ",
+            Mode::SaveAs => "Speichern unter, z. B. notizen/idee.typ",
+            Mode::PickDelete => "Zu löschende Datei suchen …",
+            Mode::ConfirmDelete(_) => "",
+        }
+    }
+
+    /// Explanation shown under the field in modes without a list.
+    fn message(&self) -> Option<String> {
+        let root = self.root.display();
+        match &self.mode {
+            Mode::CreateFile => Some(format!("Enter legt die Datei in {root} an.")),
+            Mode::SaveAs => Some(format!("Enter speichert in {root}.")),
+            Mode::ConfirmDelete(path) => Some(format!(
+                "„{path}“ endgültig löschen? Enter löscht, Esc bricht ab."
+            )),
+            _ => None,
+        }
+    }
+
+    fn accepts_input(&self) -> bool {
+        !matches!(self.mode, Mode::ConfirmDelete(_))
+    }
+
+    fn input_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus_handle = self.focus_handle.clone();
+        let entity = cx.entity();
+        // Registers the palette as the target for typed text (incl. IME).
+        let input_target = canvas(
+            |_, _, _| {},
+            move |bounds, (), window, cx| {
+                window.handle_input(&focus_handle, ElementInputHandler::new(bounds, entity), cx);
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(42.))
+            .px_3()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(input_target)
+            .when(!self.query.is_empty(), |row| {
+                row.child(div().child(SharedString::from(self.query.clone())))
+            })
+            .when(self.accepts_input(), |row| {
+                row.child(div().w(px(2.)).h(px(18.)).bg(rgb(theme::ACCENT)))
+            })
+            .when(self.query.is_empty(), |row| {
+                row.child(
+                    div()
+                        .pl_1()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(self.placeholder()),
+                )
+            })
+    }
+
+    fn row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (label, detail, hint) = match &self.items[index] {
+            Item::File(path) => match path.rsplit_once('/') {
+                Some((dir, name)) => (name.to_string(), Some(dir.to_string()), None),
+                None => (path.clone(), None, None),
+            },
+            Item::Command(command) => (command.label().to_string(), None, command.shortcut()),
+        };
+
+        div()
+            .id(("palette-row", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .cursor_pointer()
+            .when(index == self.selected, |row| row.bg(rgb(theme::BORDER)))
+            .hover(|row| row.bg(rgb(theme::BORDER)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.selected = index;
+                this.confirm_selected(cx);
+            }))
+            .child(label)
+            .when_some(detail, |row, detail| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(detail),
+                )
+            })
+            .when_some(hint, |row, hint| {
+                row.child(
+                    div()
+                        .ml_auto()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(hint),
+                )
+            })
+    }
+}
+
+impl EntityInputHandler for Palette {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = text::range_from_utf16(&self.query, &range_utf16);
+        actual_range.replace(text::range_to_utf16(&self.query, &range));
+        Some(self.query[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = text::offset_to_utf16(&self.query, self.query.len());
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked
+            .as_ref()
+            .map(|range| text::range_to_utf16(&self.query, range))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.marked = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_input() {
+            return;
+        }
+        if let Some(marked) = self.marked.take() {
+            self.query.truncate(marked.start);
+        }
+        self.query
+            .extend(new_text.chars().filter(|c| !c.is_control()));
+        self.update_items(cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_input() {
+            return;
+        }
+        if let Some(marked) = self.marked.take() {
+            self.query.truncate(marked.start);
+        }
+        let start = self.query.len();
+        self.query
+            .extend(new_text.chars().filter(|c| !c.is_control()));
+        self.marked = (self.query.len() > start).then_some(start..self.query.len());
+        self.update_items(cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: gpui::Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for Palette {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_list = matches!(self.mode, Mode::Files | Mode::Commands | Mode::PickDelete);
+        let visible = self.scroll..(self.scroll + VISIBLE_ROWS).min(self.items.len());
+        let rows: Vec<_> = visible.map(|index| self.row(index, cx)).collect();
+
+        div()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::delete_back))
+            // Clicks inside must not reach the backdrop, which dismisses.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .w(px(580.))
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .child(self.input_row(cx))
+            .when_some(self.message(), |palette, message| {
+                palette.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(message),
+                )
+            })
+            .when(has_list, |palette| {
+                palette.child(div().flex().flex_col().py_1().children(rows).when(
+                    self.items.is_empty(),
+                    |list| {
+                        list.child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("Keine Treffer"),
+                        )
+                    },
+                ))
+            })
+    }
+}

@@ -1,0 +1,45 @@
+// Release builds are GUI-only; no console window should flash up on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod editor;
+mod honeycomb;
+mod palette;
+mod text;
+mod theme;
+mod workspace;
+
+use gpui::{
+    App, AppContext as _, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px,
+    size,
+};
+
+use crate::app::Hive;
+
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        editor::bind_keys(cx);
+        palette::bind_keys(cx);
+        app::bind_keys(cx);
+        typst_gpui::bind_keys(cx);
+
+        let root = workspace::root_from_args();
+
+        let bounds = Bounds::centered(None, size(px(1040.), px(680.)), cx);
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Hive".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| Hive::new(root, window, cx)),
+        )
+        .expect("failed to open window");
+
+        cx.activate(true);
+    });
+}

@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/typst-gpui"]
+
+[workspace.dependencies]
+gpui = "0.2.2"
+
+[package]
+name = "hive"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+gpui.workspace = true
+typst-gpui = { path = "crates/typst-gpui" }
+unicode-segmentation = "1"
+
+# GPUI and Typst are large dependency trees and a lot of work happens inside
+# them every frame / every compile. Optimizing dependencies keeps debug builds
+# usable without slowing down iteration on our own crates.
+[profile.dev.package."*"]
+opt-level = 2

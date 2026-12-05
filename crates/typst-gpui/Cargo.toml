@@ -1,0 +1,30 @@
+[package]
+name = "typst-gpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Compiles Typst documents in the background and shows them in GPUI."
+publish = false
+
+[dependencies]
+gpui.workspace = true
+typst = "0.15.1"
+typst-layout = "0.15.1"
+typst-render = "0.15.1"
+comemo = "0.5"
+futures = "0.3"
+image = { version = "0.25", default-features = false }
+ttf-parser = "0.25.1"
+lyon = "1.0.19"
+
+[dependencies.typst-kit]
+version = "0.15.1"
+default-features = false
+features = [
+    "embedded-fonts",
+    "scan-fonts",
+    "system-files",
+    "system-packages",
+    "system-downloader",
+    "datetime",
+]

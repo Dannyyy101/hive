@@ -1,0 +1,5 @@
+# GPUI is pre-1.0 and tracks the latest stable Rust; Zed itself pins 1.100.
+[toolchain]
+channel = "stable"
+profile = "default"
+components = ["rustfmt", "clippy"]
