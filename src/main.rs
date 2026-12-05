@@ -5,9 +5,11 @@ mod app;
 mod buffer;
 mod comb;
 mod editor;
+mod find_bar;
 mod honeycomb;
 mod palette;
 mod project;
+mod search;
 mod text;
 mod theme;
 mod ui_text;
@@ -25,6 +27,7 @@ fn main() {
     Application::new().run(|cx: &mut App| {
         editor::bind_keys(cx);
         palette::bind_keys(cx);
+        find_bar::bind_keys(cx);
         app::bind_keys(cx);
         typst_gpui::bind_keys(cx);
 

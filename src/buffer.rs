@@ -368,6 +368,78 @@ impl Buffer {
         }
     }
 
+    /// Replaces several ranges at once (find and replace) as one undo step
+    /// of its own. Ranges are offsets into the current text.
+    ///
+    /// Overlapping ranges or ones off char boundaries are a bug in the
+    /// caller: debug builds panic, release builds skip them rather than
+    /// corrupt the text.
+    pub fn replace_ranges(&mut self, mut edits: Vec<(Range<usize>, String)>, cursor: AfterReplace) {
+        self.finish_composition();
+        edits.sort_by_key(|(range, _)| range.start);
+        let mut end = 0;
+        edits.retain(|(range, _)| {
+            let valid = range.start >= end
+                && range.start <= range.end
+                && self.text.is_char_boundary(range.start)
+                && self.text.is_char_boundary(range.end);
+            debug_assert!(valid, "bad edit range {range:?}");
+            if valid {
+                end = range.end;
+            }
+            valid
+        });
+
+        let mut transaction = Transaction::new(self.selection_state(), EditKind::Other);
+        let changes: Vec<Change> = edits
+            .into_iter()
+            .map(|(range, new)| Change {
+                start: range.start,
+                old: self.text[range].to_string(),
+                new: normalize_newlines(&new).into_owned(),
+            })
+            .filter(|change| change.old != change.new)
+            .collect();
+        let Some(last) = changes.last() else {
+            return;
+        };
+        let selection = match cursor {
+            AfterReplace::CursorAfterLast => {
+                // Sorted, so all other changes lie before the last one.
+                let end = changes
+                    .iter()
+                    .map(|c| c.new.len() as isize - c.old.len() as isize)
+                    .sum::<isize>()
+                    .saturating_add((last.start + last.old.len()) as isize)
+                    as usize;
+                end..end
+            }
+            AfterReplace::KeepSelection => {
+                shifted(&changes, self.selection.start)..shifted(&changes, self.selection.end)
+            }
+        };
+        // Back to front, so the offsets of the ones still to come hold.
+        // Undo reverts them in the opposite order, front to back.
+        for change in changes.into_iter().rev() {
+            self.splice(change.start..change.start + change.old.len(), &change.new);
+            transaction.changes.push(change);
+        }
+        self.text_changed();
+        self.selection = selection;
+        if self.selection.is_empty() {
+            self.reversed = false;
+        }
+        transaction.after = self.selection_state();
+        self.history.redo.clear();
+        self.history.undo.push(transaction);
+    }
+
+    /// Selects `range`, with the cursor at its end.
+    pub fn select(&mut self, range: Range<usize>) {
+        self.move_to(range.start, false);
+        self.move_to(range.end, true);
+    }
+
     fn target(&self, range: Option<Range<usize>>) -> Range<usize> {
         range
             .or_else(|| self.marked.clone())
@@ -614,6 +686,34 @@ impl Buffer {
             .find('\n')
             .map_or(self.text.len(), |i| offset + i)
     }
+}
+
+/// Where the cursor goes after [`Buffer::replace_ranges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterReplace {
+    /// Right after the last replacement (replacing one match).
+    CursorAfterLast,
+    /// The selection stays on the same text, moved along with the
+    /// replacements before it (replacing all matches).
+    KeepSelection,
+}
+
+/// Where `offset` in the text before `changes` (sorted, applied at once)
+/// ends up after them. An offset inside a replaced range moves to the end
+/// of its replacement.
+fn shifted(changes: &[Change], offset: usize) -> usize {
+    let mut shift = 0isize;
+    for change in changes {
+        let end = change.start + change.old.len();
+        if offset < end && offset > change.start {
+            return (change.start + change.new.len()).saturating_add_signed(shift);
+        }
+        if end > offset || (end == offset && change.start == offset) {
+            break;
+        }
+        shift += change.new.len() as isize - change.old.len() as isize;
+    }
+    offset.saturating_add_signed(shift)
 }
 
 /// `\r\n` and lone `\r` become `\n`.
@@ -1040,6 +1140,106 @@ mod tests {
         buffer.unmark();
         assert!(!buffer.undo());
         assert_eq!(buffer.text(), "ab");
+    }
+
+    #[test]
+    fn replacing_ranges_is_one_undo_step() {
+        let mut buffer = at("a cat, a cät, a cat", 0);
+        type_text(&mut buffer, "x");
+        buffer.move_to(3, false);
+        let before = buffer.selection();
+        let text = buffer.text().to_string();
+        // Different lengths, multi-byte text in between.
+        let edits = ["cat", "cät"]
+            .iter()
+            .flat_map(|word| text.match_indices(word))
+            .map(|(i, word)| (i..i + word.len(), "dog".to_string()))
+            .collect();
+        buffer.replace_ranges(edits, AfterReplace::CursorAfterLast);
+        assert_eq!(buffer.text(), "xa dog, a dog, a dog");
+        assert_eq!(buffer.cursor(), "xa dog, a dog, a dog".len());
+        assert!(buffer.is_dirty());
+
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "xa cat, a cät, a cat");
+        assert_eq!(buffer.selection(), before);
+        assert!(buffer.redo());
+        assert_eq!(buffer.text(), "xa dog, a dog, a dog");
+        assert!(buffer.undo());
+        assert!(buffer.undo(), "the typing before is a step of its own");
+        assert_eq!(buffer.text(), "a cat, a cät, a cat");
+    }
+
+    #[test]
+    fn replacing_ranges_puts_the_cursor_after_the_last_one() {
+        let mut buffer = at("aXbXc", 0);
+        buffer.replace_ranges(
+            vec![(3..4, "--".into()), (1..2, "".into())],
+            AfterReplace::CursorAfterLast,
+        );
+        assert_eq!(buffer.text(), "ab--c");
+        assert_eq!(buffer.cursor(), 4);
+    }
+
+    #[test]
+    fn replacing_ranges_with_nothing_to_change_records_nothing() {
+        let mut buffer = at("abc", 0);
+        buffer.replace_ranges(vec![(0..1, "a".into())], AfterReplace::CursorAfterLast);
+        buffer.replace_ranges(Vec::new(), AfterReplace::KeepSelection);
+        assert!(!buffer.undo());
+        assert!(!buffer.is_dirty());
+    }
+
+    #[test]
+    fn replacing_ranges_can_keep_the_selection_in_place() {
+        // Selection "cd": one replacement before it grows the text, one
+        // after it doesn't matter.
+        let mut buffer = at("ab cd ab", 0);
+        buffer.select(3..5);
+        buffer.replace_ranges(
+            vec![(0..2, "xyz".into()), (6..8, "".into())],
+            AfterReplace::KeepSelection,
+        );
+        assert_eq!(buffer.text(), "xyz cd ");
+        assert_eq!(buffer.selected_text(), "cd");
+
+        // A cursor inside a replaced range moves to its end; one at its
+        // start stays before it.
+        let mut buffer = at("aXXb", 2);
+        buffer.replace_ranges(vec![(1..3, "Y".into())], AfterReplace::KeepSelection);
+        assert_eq!((buffer.text(), buffer.cursor()), ("aYb", 2));
+        let mut buffer = at("aXXb", 1);
+        buffer.replace_ranges(vec![(1..3, "Y".into())], AfterReplace::KeepSelection);
+        assert_eq!(buffer.cursor(), 1);
+        // A selected match replaced in place stays selected.
+        let mut buffer = at("a XX b", 0);
+        buffer.select(2..4);
+        buffer.replace_ranges(vec![(2..4, "long".into())], AfterReplace::KeepSelection);
+        assert_eq!(buffer.selected_text(), "long");
+    }
+
+    #[test]
+    fn insertions_put_the_cursor_after_the_inserted_text() {
+        let mut buffer = at("ab", 0);
+        buffer.replace_ranges(vec![(1..1, "xy".into())], AfterReplace::CursorAfterLast);
+        assert_eq!((buffer.text(), buffer.cursor()), ("axyb", 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "bad edit range")]
+    fn overlapping_ranges_are_a_bug() {
+        let mut buffer = at("abcd", 0);
+        buffer.replace_ranges(
+            vec![(0..2, "x".into()), (1..3, "y".into())],
+            AfterReplace::CursorAfterLast,
+        );
+    }
+
+    #[test]
+    fn select_puts_the_cursor_at_the_end() {
+        let mut buffer = at("hello", 0);
+        buffer.select(1..4);
+        assert_eq!((buffer.selection(), buffer.cursor()), (1..4, 4));
     }
 
     #[test]

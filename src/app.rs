@@ -73,7 +73,7 @@ pub struct Hive {
 impl Hive {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let comb = cx.new(|_| Comb::default());
-        let editor = cx.new(Editor::new);
+        let editor = cx.new(|cx| Editor::new(window, cx));
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&comb, window, |this, _, event, window, cx| match event {

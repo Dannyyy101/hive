@@ -24,9 +24,12 @@ from (`cargo run -- path/to/folder`).
 | `Ctrl+P`           | Find and open a file                                |
 | `Ctrl+Shift+P`     | Commands: create, delete, save file                 |
 | `Ctrl+S`           | Save (asks for a path if the text is untitled)      |
-| `Esc`              | Close the palette / leave the editor                |
+| `Ctrl+F`           | Find in the open file (Enter / Shift+Enter: next / previous) |
+| `Ctrl+H`           | Find and replace (Enter in the replace field: replace, `Ctrl+Alt+Enter`: replace all; Tab switches fields) |
+| `Esc`              | Close the palette or find bar / leave the editor    |
 
-On macOS it's `Cmd` instead of `Ctrl`.
+On macOS it's `Cmd` instead of `Ctrl`, except find and replace: `Cmd+Alt+F`
+(`Cmd+H` hides the app there).
 
 Opening a `.typ` file shows a live preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing.
@@ -41,6 +44,8 @@ incremental.
 | `src/main.rs`   | `Application` setup, opens the window              |
 | `src/app.rs`    | `Hive` root view: the comb and the screens it opens |
 | `src/editor.rs` | Multi-line text editor (wrapping, selection, IME)  |
+| `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
+| `src/search.rs` | Plain and regex search, replacements, match navigation |
 | `src/honeycomb.rs` | Cell layout, scaling and hit testing            |
 | `src/palette.rs` | Command palette (file finder, commands)          |
 | `src/workspace.rs` | File listing, fuzzy matching, path checks       |
