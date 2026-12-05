@@ -51,6 +51,8 @@ actions!(
         Copy,
         Cut,
         Paste,
+        Undo,
+        Redo,
         Close,
     ]
 );
@@ -97,6 +99,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-c", Copy, ctx),
         KeyBinding::new("secondary-x", Cut, ctx),
         KeyBinding::new("secondary-v", Paste, ctx),
+        KeyBinding::new("secondary-z", Undo, ctx),
+        KeyBinding::new("secondary-y", Redo, ctx),
+        KeyBinding::new("secondary-shift-z", Redo, ctx),
         KeyBinding::new("escape", Close, ctx),
     ]);
 }
@@ -446,6 +451,12 @@ impl Render for Editor {
             Delete => |this, cx| this.change(cx, Buffer::delete),
             Newline => |this, cx| this.change(cx, |buffer| buffer.insert("\n")),
             Tab => |this, cx| this.change(cx, |buffer| buffer.insert(INDENT)),
+            Undo => |this, cx| this.change(cx, |buffer| {
+                buffer.undo();
+            }),
+            Redo => |this, cx| this.change(cx, |buffer| {
+                buffer.redo();
+            }),
         });
         root.on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
