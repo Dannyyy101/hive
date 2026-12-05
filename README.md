@@ -1,3 +1,5 @@
+<img src="assets/logo/hive.svg" alt="" width="96" align="right">
+
 # Hive
 
 Desktop app in Rust, built on [GPUI](https://www.gpui.rs/) — the UI framework
@@ -53,6 +55,8 @@ incremental.
 | `src/theme.rs`  | Color palette                                      |
 | `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
+| `assets/logo/`  | App icon: SVGs, `hive.ico` and `generate.py`, which draws both (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
+| `build.rs`      | Embeds the icon into the Windows executable        |
 
 GPUI notes: UI is a tree of `div()` elements styled with a Tailwind-like API.
 State lives in entities (`cx.new`), and a view is an entity implementing
