@@ -14,6 +14,9 @@ const ICON: &[u8] = include_bytes!("../assets/logo/hive.png");
 
 /// Must run on the main thread once the app is running; does nothing
 /// otherwise.
+// TODO: once Hive ships as an `.app`, its bundle icon (an `.icns` with a
+// 1024 px image) should take over and this call go, or it overrides the
+// bundle's icon at every start.
 pub fn set() {
     let Some(main_thread) = MainThreadMarker::new() else {
         return;
@@ -23,7 +26,9 @@ pub fn set() {
         return;
     };
     let app = NSApplication::sharedApplication(main_thread);
-    // SAFETY: on the main thread (checked above), with a valid image.
+    // SAFETY: objc2 marks the setter unsafe because AppKit might not
+    // accept `None`; we pass an image, and no other invariant applies
+    // (the main thread is already guaranteed by `MainThreadMarker`).
     unsafe { app.setApplicationIconImage(Some(&image)) };
 }
 
