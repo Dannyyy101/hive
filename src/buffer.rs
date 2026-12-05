@@ -1,15 +1,16 @@
 //! The editor's data model, free of GPUI: text, selection, IME composition
 //! and cursor movement over byte offsets.
 //!
-//! All text changes go through [`Buffer::edit`]; that is the hook for an
-//! undo stack later. The text never contains `\r`: line endings are
-//! normalized on the way in and restored on the way out
-//! ([`Buffer::file_contents`]).
+//! All text changes go through one private method that records them in
+//! the undo history ([`Buffer::undo`], [`Buffer::redo`]). The text never
+//! contains `\r`: line endings are normalized on the way in and restored on
+//! the way out ([`Buffer::file_contents`]).
 
 use std::{
     borrow::Cow,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     ops::Range,
+    time::{Duration, Instant},
 };
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation as _};
@@ -48,7 +49,7 @@ pub enum Motion {
 
 /// Identifies a text cheaply enough to compare after every edit: the
 /// length rules out almost everything, the hash the rest.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fingerprint {
     len: usize,
     hash: u64,
@@ -77,6 +78,106 @@ impl Default for Fingerprint {
     }
 }
 
+/// Typing that pauses longer than this starts a new undo step. Shorter
+/// than a thinking pause, longer than the gap between keystrokes of a slow
+/// typist, so a word is not undone letter by letter.
+const GROUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What caused an edit; consecutive edits of the same kind can become one
+/// undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    /// A single grapheme typed (possibly over a selection).
+    Typing,
+    /// The grapheme before the cursor deleted.
+    Backspace,
+    /// The grapheme after the cursor deleted.
+    DeleteForward,
+    /// Anything else (paste, cut, tab, IME): always its own step.
+    Other,
+}
+
+/// `old` at byte `start` was replaced by `new`.
+#[derive(Debug)]
+struct Change {
+    start: usize,
+    old: String,
+    new: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectionState {
+    range: Range<usize>,
+    reversed: bool,
+}
+
+/// One undo step: changes applied in order, and the selection around them.
+#[derive(Debug)]
+struct Transaction {
+    changes: Vec<Change>,
+    before: SelectionState,
+    after: SelectionState,
+    kind: EditKind,
+    /// When the last change was added.
+    last_edit: Instant,
+    /// No more changes may be merged into this step.
+    sealed: bool,
+}
+
+impl Transaction {
+    fn new(before: SelectionState, kind: EditKind) -> Self {
+        Self {
+            changes: Vec::new(),
+            after: before.clone(),
+            before,
+            kind,
+            last_edit: Instant::now(),
+            sealed: kind == EditKind::Other,
+        }
+    }
+
+    /// Whether `change`, made with the selection at `before`, continues
+    /// this step.
+    fn continues_with(
+        &self,
+        kind: EditKind,
+        change: &Change,
+        before: &SelectionState,
+        now: Instant,
+    ) -> bool {
+        if self.sealed
+            || kind != self.kind
+            || *before != self.after
+            || now.saturating_duration_since(self.last_edit) > GROUP_TIMEOUT
+        {
+            return false;
+        }
+        match kind {
+            // A word boundary (whitespace after non-whitespace) starts a new
+            // step, so undo goes back word by word.
+            EditKind::Typing => {
+                let previous = self.changes.last().map_or("", |c| c.new.as_str());
+                change.old.is_empty() && !(is_blank(&change.new) && !is_blank(previous))
+            }
+            EditKind::Backspace | EditKind::DeleteForward => true,
+            EditKind::Other => false,
+        }
+    }
+}
+
+fn is_blank(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(char::is_whitespace)
+}
+
+#[derive(Debug, Default)]
+struct History {
+    undo: Vec<Transaction>,
+    redo: Vec<Transaction>,
+    /// An IME composition in progress. Its intermediate states are
+    /// collected here and become one step once it is committed.
+    composition: Option<(Transaction, Fingerprint)>,
+}
+
 #[derive(Default)]
 pub struct Buffer {
     text: String,
@@ -95,6 +196,8 @@ pub struct Buffer {
     /// The text differs from `saved`. Typing something and deleting it
     /// again makes the buffer clean again.
     dirty: bool,
+    /// Boxed: it is rarely touched and would make every document large.
+    history: Box<History>,
 }
 
 impl Buffer {
@@ -164,15 +267,30 @@ impl Buffer {
 
     // --- Editing -----------------------------------------------------------
 
-    /// Replaces `range` with `new_text` and puts the cursor after it. The
-    /// only place the text changes.
+    /// Replaces `range` with `new_text` and puts the cursor after it.
     pub fn edit(&mut self, range: Range<usize>, new_text: &str) {
-        let new_text = normalize_newlines(new_text);
-        self.text.replace_range(range.clone(), &new_text);
-        self.revision += 1;
-        self.dirty = !self.saved.matches(&self.text);
-        self.marked = None;
-        self.collapse_to(range.start + new_text.len());
+        let kind = if new_text.graphemes(true).count() == 1 {
+            EditKind::Typing
+        } else {
+            EditKind::Other
+        };
+        self.edit_as(range, new_text, kind);
+        self.finish_composition();
+    }
+
+    /// Like [`Self::edit`], recorded in the history as `kind`. Every text
+    /// change made by the user goes through here.
+    fn edit_as(&mut self, range: Range<usize>, new_text: &str, kind: EditKind) {
+        let before = self.selection_state();
+        let change = Change {
+            start: range.start,
+            old: self.text[range.clone()].to_string(),
+            new: normalize_newlines(new_text).into_owned(),
+        };
+        self.splice(range, &change.new);
+        self.text_changed();
+        self.collapse_to(change.start + change.new.len());
+        self.record(change, kind, before);
     }
 
     /// Replaces `range`, or else the IME composition, or else the selection.
@@ -192,9 +310,16 @@ impl Buffer {
     ) {
         let range = self.target(range);
         let start = range.start;
-        self.edit(range, new_text);
+        if self.history.composition.is_none() {
+            let transaction = Transaction::new(self.selection_state(), EditKind::Other);
+            self.history.composition = Some((transaction, Fingerprint::of(&self.text)));
+        }
+        self.edit_as(range, new_text, EditKind::Other);
         let end = self.selection.end;
         self.marked = (end > start).then_some(start..end);
+        if self.marked.is_none() {
+            self.finish_composition();
+        }
         let len = end - start;
         if let Some(selected) = selected {
             let clamp = |offset: usize| start + offset.min(len);
@@ -205,6 +330,7 @@ impl Buffer {
 
     pub fn unmark(&mut self) {
         self.marked = None;
+        self.finish_composition();
     }
 
     /// Inserts `text` over the selection (or composition).
@@ -212,20 +338,34 @@ impl Buffer {
         self.replace(None, text);
     }
 
+    /// Like [`Self::insert`], but always its own undo step, even for a
+    /// single character, which [`Self::insert`] would merge with typing.
+    pub fn paste(&mut self, text: &str) {
+        let range = self.target(None);
+        self.edit_as(range, text, EditKind::Other);
+        self.finish_composition();
+    }
+
     /// Deletes the selection, or else the grapheme before the cursor.
     pub fn backspace(&mut self) {
-        if self.selection.is_empty() {
-            self.select_to(self.previous_boundary(self.cursor()));
+        if self.selection.is_empty() && self.marked.is_none() {
+            let cursor = self.cursor();
+            let start = self.previous_boundary(cursor);
+            self.edit_as(start..cursor, "", EditKind::Backspace);
+        } else {
+            self.replace(None, "");
         }
-        self.replace(None, "");
     }
 
     /// Deletes the selection, or else the grapheme after the cursor.
     pub fn delete(&mut self) {
-        if self.selection.is_empty() {
-            self.select_to(self.next_boundary(self.cursor()));
+        if self.selection.is_empty() && self.marked.is_none() {
+            let cursor = self.cursor();
+            let end = self.next_boundary(cursor);
+            self.edit_as(cursor..end, "", EditKind::DeleteForward);
+        } else {
+            self.replace(None, "");
         }
-        self.replace(None, "");
     }
 
     fn target(&self, range: Option<Range<usize>>) -> Range<usize> {
@@ -234,11 +374,116 @@ impl Buffer {
             .unwrap_or_else(|| self.selection.clone())
     }
 
+    /// Replaces `range` in the text without touching selection or history.
+    fn splice(&mut self, range: Range<usize>, new_text: &str) {
+        self.text.replace_range(range, new_text);
+        self.marked = None;
+    }
+
+    fn text_changed(&mut self) {
+        self.revision += 1;
+        self.dirty = !self.saved.matches(&self.text);
+    }
+
+    // --- Undo ------------------------------------------------------------------
+
+    /// Reverts the last undo step, restoring text and selection. Returns
+    /// whether there was anything to undo.
+    pub fn undo(&mut self) -> bool {
+        self.finish_composition();
+        let Some(mut transaction) = self.history.undo.pop() else {
+            return false;
+        };
+        for change in transaction.changes.iter().rev() {
+            self.splice(change.start..change.start + change.new.len(), &change.old);
+        }
+        self.text_changed();
+        self.restore_selection(&transaction.before);
+        transaction.sealed = true;
+        self.history.redo.push(transaction);
+        self.seal_undo_step();
+        true
+    }
+
+    /// Re-applies the last undone step. Returns whether there was one.
+    pub fn redo(&mut self) -> bool {
+        self.finish_composition();
+        let Some(transaction) = self.history.redo.pop() else {
+            return false;
+        };
+        for change in &transaction.changes {
+            self.splice(change.start..change.start + change.old.len(), &change.new);
+        }
+        self.text_changed();
+        self.restore_selection(&transaction.after);
+        self.history.undo.push(transaction);
+        true
+    }
+
+    fn record(&mut self, change: Change, kind: EditKind, before: SelectionState) {
+        let after = self.selection_state();
+        if let Some((composition, _)) = &mut self.history.composition {
+            composition.changes.push(change);
+            composition.after = after;
+            return;
+        }
+        if change.old == change.new {
+            return;
+        }
+        self.history.redo.clear();
+        let now = Instant::now();
+        let transaction = match self.history.undo.last_mut() {
+            Some(last) if last.continues_with(kind, &change, &before, now) => last,
+            _ => {
+                self.history.undo.push(Transaction::new(before, kind));
+                self.history.undo.last_mut().expect("just pushed")
+            }
+        };
+        transaction.changes.push(change);
+        transaction.after = after;
+        transaction.last_edit = now;
+    }
+
+    /// Turns a pending IME composition into one undo step, unless it left
+    /// the text as it was.
+    fn finish_composition(&mut self) {
+        let Some((mut transaction, initial)) = self.history.composition.take() else {
+            return;
+        };
+        if initial.matches(&self.text) {
+            return;
+        }
+        transaction.after = self.selection_state();
+        self.history.redo.clear();
+        self.history.undo.push(transaction);
+    }
+
+    /// The next edit starts a new undo step.
+    fn seal_undo_step(&mut self) {
+        self.finish_composition();
+        if let Some(last) = self.history.undo.last_mut() {
+            last.sealed = true;
+        }
+    }
+
+    fn selection_state(&self) -> SelectionState {
+        SelectionState {
+            range: self.selection.clone(),
+            reversed: self.reversed,
+        }
+    }
+
+    fn restore_selection(&mut self, state: &SelectionState) {
+        self.selection = self.clamp(state.range.start)..self.clamp(state.range.end);
+        self.reversed = state.reversed;
+    }
+
     // --- Selection -----------------------------------------------------------
 
     /// Applies `motion`; with `extend` the selection grows instead of
     /// collapsing.
     pub fn motion(&mut self, motion: Motion, extend: bool) {
+        self.seal_undo_step();
         let cursor = self.cursor();
         // Plain left/right on a selection just collapse it to that side.
         if !extend && !self.selection.is_empty() {
@@ -263,6 +508,7 @@ impl Buffer {
 
     /// Moves the cursor to `offset`, extending the selection if asked.
     pub fn move_to(&mut self, offset: usize, extend: bool) {
+        self.seal_undo_step();
         let offset = self.clamp(offset);
         if extend {
             self.select_to(offset);
@@ -272,6 +518,7 @@ impl Buffer {
     }
 
     pub fn select_all(&mut self) {
+        self.seal_undo_step();
         self.collapse_to(0);
         self.select_to(self.text.len());
     }
@@ -554,6 +801,245 @@ mod tests {
         buffer.replace_and_mark(None, "", None);
         assert_eq!(buffer.text(), "ab");
         assert_eq!(buffer.marked(), None);
+    }
+
+    /// Types `text` one grapheme at a time, as the platform delivers it.
+    fn type_text(buffer: &mut Buffer, text: &str) {
+        for grapheme in text.graphemes(true) {
+            buffer.replace(None, grapheme);
+        }
+    }
+
+    /// Pretends the last edit happened long ago.
+    fn pause(buffer: &mut Buffer) {
+        let last = buffer.history.undo.last_mut().unwrap();
+        last.last_edit -= GROUP_TIMEOUT * 2;
+    }
+
+    #[test]
+    fn undo_and_redo_restore_text_and_selection() {
+        let mut buffer = at("hello world", 6);
+        buffer.move_to(11, true);
+        buffer.insert("there");
+        assert_eq!(buffer.text(), "hello there");
+
+        assert!(buffer.undo());
+        assert_eq!(buffer.text(), "hello world");
+        assert_eq!(buffer.selection(), 6..11);
+
+        assert!(buffer.redo());
+        assert_eq!(buffer.text(), "hello there");
+        assert_eq!(buffer.selection(), 11..11);
+        assert!(!buffer.redo());
+    }
+
+    #[test]
+    fn reversed_selection_is_restored() {
+        let mut buffer = at("abcd", 3);
+        buffer.move_to(1, true);
+        buffer.backspace();
+        buffer.undo();
+        assert_eq!((buffer.selection(), buffer.is_reversed()), (1..3, true));
+    }
+
+    #[test]
+    fn nothing_to_undo() {
+        let mut buffer = at("abc", 1);
+        assert!(!buffer.undo());
+        assert!(!buffer.redo());
+        assert_eq!(buffer.text(), "abc");
+    }
+
+    #[test]
+    fn typing_is_undone_word_by_word() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "hello world");
+        buffer.undo();
+        assert_eq!(buffer.text(), "hello");
+        assert_eq!(buffer.cursor(), 5);
+        buffer.undo();
+        assert_eq!(buffer.text(), "");
+        assert!(!buffer.undo());
+    }
+
+    #[test]
+    fn typing_over_a_selection_is_one_step() {
+        let mut buffer = at("a old b", 2);
+        buffer.move_to(5, true);
+        type_text(&mut buffer, "new");
+        assert_eq!(buffer.text(), "a new b");
+        buffer.undo();
+        assert_eq!(buffer.text(), "a old b");
+        assert_eq!(buffer.selection(), 2..5);
+    }
+
+    #[test]
+    fn a_pause_starts_a_new_step() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "ab");
+        pause(&mut buffer);
+        type_text(&mut buffer, "cd");
+        buffer.undo();
+        assert_eq!(buffer.text(), "ab");
+    }
+
+    #[test]
+    fn moving_the_cursor_starts_a_new_step() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "ab");
+        buffer.motion(Motion::Left, false);
+        buffer.motion(Motion::Right, false);
+        type_text(&mut buffer, "c");
+        buffer.undo();
+        assert_eq!(buffer.text(), "ab");
+    }
+
+    #[test]
+    fn deleting_runs_are_one_step() {
+        let mut buffer = at("abcdef", 3);
+        buffer.backspace();
+        buffer.backspace();
+        assert_eq!(buffer.text(), "adef");
+        buffer.delete();
+        buffer.delete();
+        assert_eq!(buffer.text(), "af");
+
+        buffer.undo();
+        assert_eq!(buffer.text(), "adef");
+        assert_eq!(buffer.cursor(), 1);
+        buffer.undo();
+        assert_eq!(buffer.text(), "abcdef");
+        assert_eq!(buffer.cursor(), 3);
+    }
+
+    #[test]
+    fn backspace_at_the_start_records_nothing() {
+        let mut buffer = at("ab", 0);
+        buffer.backspace();
+        assert!(!buffer.undo());
+    }
+
+    #[test]
+    fn pasting_is_its_own_step() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "a");
+        buffer.paste("pasted");
+        type_text(&mut buffer, "b");
+        buffer.undo();
+        assert_eq!(buffer.text(), "apasted");
+        buffer.undo();
+        assert_eq!(buffer.text(), "a");
+    }
+
+    #[test]
+    fn pasting_a_single_character_is_its_own_step() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "a");
+        buffer.paste("b");
+        type_text(&mut buffer, "c");
+        buffer.undo();
+        assert_eq!(buffer.text(), "ab");
+        buffer.undo();
+        assert_eq!(buffer.text(), "a");
+        buffer.undo();
+        assert_eq!(buffer.text(), "");
+    }
+
+    #[test]
+    fn a_new_edit_after_undo_discards_redo() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "one two");
+        buffer.undo();
+        type_text(&mut buffer, "!");
+        assert!(!buffer.redo());
+        assert_eq!(buffer.text(), "one!");
+        buffer.undo();
+        assert_eq!(buffer.text(), "one");
+    }
+
+    #[test]
+    fn typing_after_undo_does_not_merge_into_the_older_step() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "ab");
+        pause(&mut buffer);
+        type_text(&mut buffer, "c");
+        buffer.undo();
+        type_text(&mut buffer, "d");
+        buffer.undo();
+        assert_eq!(buffer.text(), "ab");
+    }
+
+    #[test]
+    fn undo_back_to_the_saved_text_is_clean() {
+        let mut buffer = at("abc", 3);
+        type_text(&mut buffer, "d");
+        assert!(buffer.is_dirty());
+        buffer.undo();
+        assert!(!buffer.is_dirty());
+        buffer.redo();
+        assert!(buffer.is_dirty());
+
+        buffer.mark_saved();
+        buffer.undo();
+        assert!(buffer.is_dirty(), "the saved text has the d");
+        buffer.redo();
+        assert!(!buffer.is_dirty());
+    }
+
+    #[test]
+    fn undo_and_redo_bump_the_revision() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "a");
+        let revision = buffer.revision();
+        buffer.undo();
+        assert!(buffer.revision() > revision);
+        let revision = buffer.revision();
+        buffer.redo();
+        assert!(buffer.revision() > revision);
+    }
+
+    #[test]
+    fn ime_composition_is_recorded_once_committed() {
+        let mut buffer = at("ab", 1);
+        buffer.replace_and_mark(None, "k", None);
+        buffer.replace_and_mark(None, "かな", Some(0..3));
+        assert!(
+            buffer.history.undo.is_empty(),
+            "nothing recorded mid-composition"
+        );
+
+        buffer.replace(None, "仮名");
+        assert_eq!(buffer.text(), "a仮名b");
+        buffer.undo();
+        assert_eq!(buffer.text(), "ab");
+        assert_eq!(buffer.selection(), 1..1);
+        assert_eq!(buffer.marked(), None);
+        buffer.redo();
+        assert_eq!(buffer.text(), "a仮名b");
+        assert_eq!(buffer.cursor(), 7);
+    }
+
+    #[test]
+    fn undo_during_a_composition_commits_it_first() {
+        let mut buffer = at("ab", 1);
+        buffer.replace_and_mark(None, "x", None);
+        buffer.undo();
+        assert_eq!(buffer.text(), "ab");
+        assert_eq!(buffer.marked(), None);
+    }
+
+    #[test]
+    fn a_cancelled_composition_leaves_no_step() {
+        let mut buffer = at("ab", 1);
+        buffer.replace_and_mark(None, "x", None);
+        buffer.replace_and_mark(None, "", None);
+        assert!(!buffer.undo());
+
+        buffer.replace_and_mark(None, "y", None);
+        buffer.replace(None, "");
+        buffer.unmark();
+        assert!(!buffer.undo());
+        assert_eq!(buffer.text(), "ab");
     }
 
     #[test]
