@@ -9,5 +9,5 @@ fn main() {
         embed_resource::ParamsIncludeDirs(&["assets/logo"]),
     )
     .manifest_optional()
-    .expect("failed to compile Windows resources");
+    .expect("failed to embed the app icon (assets/logo/hive.rc)");
 }
