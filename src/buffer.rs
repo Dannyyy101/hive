@@ -338,6 +338,14 @@ impl Buffer {
         self.replace(None, text);
     }
 
+    /// Like [`Self::insert`], but always its own undo step, even for a
+    /// single character, which [`Self::insert`] would merge with typing.
+    pub fn paste(&mut self, text: &str) {
+        let range = self.target(None);
+        self.edit_as(range, text, EditKind::Other);
+        self.finish_composition();
+    }
+
     /// Deletes the selection, or else the grapheme before the cursor.
     pub fn backspace(&mut self) {
         if self.selection.is_empty() && self.marked.is_none() {
@@ -915,12 +923,26 @@ mod tests {
     fn pasting_is_its_own_step() {
         let mut buffer = Buffer::default();
         type_text(&mut buffer, "a");
-        buffer.insert("pasted");
+        buffer.paste("pasted");
         type_text(&mut buffer, "b");
         buffer.undo();
         assert_eq!(buffer.text(), "apasted");
         buffer.undo();
         assert_eq!(buffer.text(), "a");
+    }
+
+    #[test]
+    fn pasting_a_single_character_is_its_own_step() {
+        let mut buffer = Buffer::default();
+        type_text(&mut buffer, "a");
+        buffer.paste("b");
+        type_text(&mut buffer, "c");
+        buffer.undo();
+        assert_eq!(buffer.text(), "ab");
+        buffer.undo();
+        assert_eq!(buffer.text(), "a");
+        buffer.undo();
+        assert_eq!(buffer.text(), "");
     }
 
     #[test]

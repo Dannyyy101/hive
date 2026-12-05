@@ -256,7 +256,7 @@ impl Editor {
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.change(cx, |buffer| buffer.insert(&text));
+            self.change(cx, |buffer| buffer.paste(&text));
         }
     }
 
