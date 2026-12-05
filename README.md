@@ -25,10 +25,11 @@ from (`cargo run -- path/to/folder`).
 | `Ctrl+Shift+P`     | Commands: create, delete, save file                 |
 | `Ctrl+S`           | Save (asks for a path if the text is untitled)      |
 | `Ctrl+F`           | Find in the open file (Enter / Shift+Enter: next / previous) |
-| `Ctrl+H`           | Find and replace (Enter in the replace field: replace, `Ctrl+Alt+Enter`: replace all) |
+| `Ctrl+H`           | Find and replace (Enter in the replace field: replace, `Ctrl+Alt+Enter`: replace all; Tab switches fields) |
 | `Esc`              | Close the palette or find bar / leave the editor    |
 
-On macOS it's `Cmd` instead of `Ctrl`.
+On macOS it's `Cmd` instead of `Ctrl`, except find and replace: `Cmd+Alt+F`
+(`Cmd+H` hides the app there).
 
 Opening a `.typ` file shows a live preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing.

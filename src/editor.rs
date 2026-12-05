@@ -17,8 +17,8 @@ use gpui::{
 };
 
 use crate::{
-    buffer::{Buffer, Motion},
-    find_bar::{FindBar, FindBarEvent, Status},
+    buffer::{AfterReplace, Buffer, Motion},
+    find_bar::{self, FindBar, FindBarEvent, Status},
     project::{Document, RelPath},
     search::{self, Matcher},
     text, theme,
@@ -107,7 +107,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-y", Redo, ctx),
         KeyBinding::new("secondary-shift-z", Redo, ctx),
         KeyBinding::new("secondary-f", Find, ctx),
-        KeyBinding::new("secondary-h", FindAndReplace, ctx),
+        KeyBinding::new(find_bar::REPLACE_KEY, FindAndReplace, ctx),
         KeyBinding::new("escape", Close, ctx),
     ]);
 }
@@ -144,16 +144,34 @@ pub struct Editor {
 #[derive(Default)]
 struct FindState {
     open: bool,
-    /// The compiled query; `None` if it is empty or invalid.
-    matcher: Option<Matcher>,
+    query: CompiledQuery,
     /// Sorted, non-overlapping byte ranges.
     matches: Vec<Range<usize>>,
     /// The selected match, or else the one Enter goes to next; follows
     /// the cursor.
     active: Option<usize>,
-    invalid: bool,
     /// Document generation and revision `matches` belong to.
     searched: Option<(u64, u64)>,
+}
+
+/// The find bar's query, ready to run.
+#[derive(Default)]
+enum CompiledQuery {
+    /// Nothing to look for.
+    #[default]
+    Empty,
+    /// Not a valid regular expression.
+    Invalid,
+    Ready(Matcher),
+}
+
+impl CompiledQuery {
+    fn matcher(&self) -> Option<&Matcher> {
+        match self {
+            CompiledQuery::Ready(matcher) => Some(matcher),
+            CompiledQuery::Empty | CompiledQuery::Invalid => None,
+        }
+    }
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -319,7 +337,7 @@ impl Editor {
             if replace {
                 bar.show_replace(cx);
             }
-            bar.focus(window);
+            bar.focus(window, cx);
         });
         self.find.open = true;
         self.search(cx);
@@ -351,9 +369,10 @@ impl Editor {
     /// Runs the bar's (changed) query and selects the first match from the
     /// cursor on, so typing a longer query stays on the same match.
     fn search(&mut self, cx: &mut Context<Self>) {
-        (self.find.matcher, self.find.invalid) = match self.find_bar.read(cx).query().compile() {
-            Ok(matcher) => (matcher, false),
-            Err(_) => (None, true),
+        self.find.query = match self.find_bar.read(cx).query().compile() {
+            Ok(Some(matcher)) => CompiledQuery::Ready(matcher),
+            Ok(None) => CompiledQuery::Empty,
+            Err(_) => CompiledQuery::Invalid,
         };
         self.find.searched = None;
         self.refresh_matches(cx);
@@ -375,8 +394,8 @@ impl Editor {
             let text = self.document.buffer.text();
             self.find.matches = self
                 .find
-                .matcher
-                .as_ref()
+                .query
+                .matcher()
                 .map(|matcher| matcher.find_all(text))
                 .unwrap_or_default();
             self.find.searched = Some(key);
@@ -387,7 +406,7 @@ impl Editor {
         let status = Status {
             count: self.find.matches.len(),
             active: self.find.active,
-            invalid: self.find.invalid,
+            invalid: matches!(self.find.query, CompiledQuery::Invalid),
         };
         self.find_bar
             .update(cx, |bar, cx| bar.set_status(status, cx));
@@ -421,8 +440,8 @@ impl Editor {
         let replacement = self.find_bar.read(cx).replacement().to_string();
         let new_text = self
             .find
-            .matcher
-            .as_ref()
+            .query
+            .matcher()
             .filter(|_| search::position(&self.find.matches, &selection).is_some())
             .and_then(|matcher| {
                 matcher.replacement_for(self.buffer().text(), &selection, &replacement)
@@ -431,23 +450,30 @@ impl Editor {
             return self.find_next(cx);
         };
         self.change(cx, |buffer| {
-            buffer.replace_ranges(vec![(selection, new_text)]);
+            buffer.replace_ranges(vec![(selection, new_text)], AfterReplace::CursorAfterLast);
         });
         if let Some(ix) = search::nearest(&self.find.matches, self.buffer().cursor()) {
             self.select_match(ix, cx);
         }
     }
 
-    /// Replaces every match, as one undo step.
+    /// Replaces every match, as one undo step. The selection stays on the
+    /// same text and the view doesn't move, so the user keeps their place.
     fn replace_all(&mut self, cx: &mut Context<Self>) {
-        let Some(matcher) = &self.find.matcher else {
+        let Some(matcher) = self.find.query.matcher() else {
             return;
         };
         let replacement = self.find_bar.read(cx).replacement();
         let edits = matcher.replace_all(self.buffer().text(), replacement);
-        if !edits.is_empty() {
-            self.change(cx, |buffer| buffer.replace_ranges(edits));
+        if edits.is_empty() {
+            return;
         }
+        self.document
+            .buffer
+            .replace_ranges(edits, AfterReplace::KeepSelection);
+        self.goal_x = None;
+        self.refresh_matches(cx);
+        cx.notify();
     }
 
     // --- Mouse -------------------------------------------------------------
@@ -1144,5 +1170,217 @@ impl Element for EditorElement {
                 window.paint_quad(cursor);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    /// An editor showing `text`, focused, with the real key bindings.
+    fn editor_with<'a>(
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            bind_keys(cx);
+            find_bar::bind_keys(cx);
+        });
+        let text = text.to_string();
+        let (editor, cx) = cx.add_window_view(move |window, cx| {
+            let mut editor = Editor::new(window, cx);
+            let document = Document {
+                buffer: Buffer::from_file(&text),
+                ..Document::default()
+            };
+            editor.replace_document(document, cx);
+            window.focus(&editor.focus_handle);
+            editor
+        });
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    fn text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
+        editor.read_with(cx, |editor, _| editor.buffer().text().to_string())
+    }
+
+    fn selection(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Range<usize> {
+        editor.read_with(cx, |editor, _| editor.buffer().selection())
+    }
+
+    /// Number of matches and the active one.
+    fn found(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> (usize, Option<usize>) {
+        editor.read_with(cx, |editor, _| {
+            (editor.find.matches.len(), editor.find.active)
+        })
+    }
+
+    fn is_open(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> bool {
+        editor.read_with(cx, |editor, _| editor.find.open)
+    }
+
+    fn move_cursor(editor: &Entity<Editor>, offset: usize, cx: &mut VisualTestContext) {
+        editor.update(cx, |editor, cx| {
+            editor.change(cx, |buffer| buffer.move_to(offset, false));
+        });
+    }
+
+    #[gpui::test]
+    fn typing_a_query_selects_matches_and_enter_walks_them(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("one two one two one", cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("one");
+        assert_eq!(
+            text(&editor, cx),
+            "one two one two one",
+            "typed into the bar"
+        );
+        assert_eq!(found(&editor, cx), (3, Some(0)));
+        assert_eq!(selection(&editor, cx), 0..3);
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            (selection(&editor, cx), found(&editor, cx).1),
+            (8..11, Some(1))
+        );
+        cx.simulate_keystrokes("shift-enter shift-enter");
+        assert_eq!(
+            (selection(&editor, cx), found(&editor, cx).1),
+            (16..19, Some(2))
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(selection(&editor, cx), 0..3, "wraps around");
+    }
+
+    #[gpui::test]
+    fn the_search_starts_at_the_cursor(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("ab ab ab", cx);
+        move_cursor(&editor, 4, cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("ab");
+        assert_eq!(selection(&editor, cx), 6..8);
+    }
+
+    #[gpui::test]
+    fn reopening_selects_the_old_query_so_typing_replaces_it(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("foo bar", cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("foo");
+        cx.simulate_keystrokes("escape");
+        assert!(!is_open(&editor, cx));
+        move_cursor(&editor, 7, cx);
+
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("bar");
+        assert_eq!(found(&editor, cx), (1, Some(0)));
+        assert_eq!(selection(&editor, cx), 4..7, "searched for bar, not foobar");
+    }
+
+    #[gpui::test]
+    fn editor_keys_do_not_reach_the_text_while_the_bar_has_focus(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("", cx);
+        cx.simulate_input("abc");
+        assert_eq!(text(&editor, cx), "abc");
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("secondary-z left backspace tab");
+        assert_eq!(
+            text(&editor, cx),
+            "abc",
+            "undo and arrows stayed in the bar"
+        );
+        assert_eq!(found(&editor, cx), (0, None), "backspace emptied the query");
+    }
+
+    #[gpui::test]
+    fn replace_changes_only_the_selected_match(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("cat cat cat", cx);
+        cx.simulate_keystrokes(find_bar::REPLACE_KEY);
+        assert!(is_open(&editor, cx));
+        // The search field has focus; tab goes to the replace field, where
+        // Enter replaces.
+        cx.simulate_input("cat");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("dog");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&editor, cx), "dog cat cat");
+        assert_eq!(selection(&editor, cx), 4..7, "the next match is selected");
+
+        // The cursor moved away: Enter first goes to a match, unseen text
+        // is never replaced.
+        move_cursor(&editor, 0, cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(text(&editor, cx), "dog cat cat");
+        assert_eq!(selection(&editor, cx), 4..7);
+    }
+
+    #[gpui::test]
+    fn replace_all_is_one_undo_step_and_keeps_the_selection(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("cat x\ncat x cat", cx);
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(selection(&editor, cx), 10..11);
+
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("cat");
+        cx.simulate_keystrokes(find_bar::REPLACE_KEY);
+        cx.simulate_input("lion");
+        cx.simulate_keystrokes("secondary-alt-enter");
+        assert_eq!(text(&editor, cx), "lion x\nlion x lion");
+        assert_eq!(found(&editor, cx).0, 0);
+        assert_eq!(
+            editor.read_with(cx, |editor, _| editor.buffer().selected_text().to_string()),
+            "lion",
+            "still on the second line's match, not moved to the end"
+        );
+
+        cx.simulate_keystrokes("escape secondary-z");
+        assert_eq!(text(&editor, cx), "cat x\ncat x cat");
+    }
+
+    #[gpui::test]
+    fn matches_follow_edits_and_escape_closes_the_bar_first(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("a", cx);
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let observed = closed.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| {
+                let EditorEvent::Close = event;
+                observed.set(true);
+            })
+            .detach();
+        });
+
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("a");
+        editor.update_in(cx, |editor, window, _| window.focus(&editor.focus_handle));
+        move_cursor(&editor, 1, cx);
+        cx.simulate_input("a");
+        assert_eq!(text(&editor, cx), "aa");
+        assert_eq!(found(&editor, cx), (2, Some(0)));
+
+        cx.simulate_keystrokes("escape");
+        assert!(!is_open(&editor, cx));
+        assert!(!closed.get(), "only the bar closed");
+        cx.simulate_keystrokes("escape");
+        assert!(closed.get());
+    }
+
+    #[gpui::test]
+    fn an_invalid_regex_finds_nothing(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("(a)", cx);
+        cx.simulate_keystrokes("secondary-f");
+        let bar = editor.read_with(cx, |editor, _| editor.find_bar.clone());
+        bar.update(cx, |bar, cx| bar.toggle_option(true, cx));
+        cx.simulate_input("(");
+        assert_eq!(found(&editor, cx), (0, None));
+        assert!(editor.read_with(cx, |editor, _| matches!(
+            editor.find.query,
+            CompiledQuery::Invalid
+        )));
     }
 }

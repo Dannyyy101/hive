@@ -61,7 +61,8 @@ pub const REPLACE_ALL: &str = "Replace all";
 pub const NO_RESULTS: &str = "No results";
 pub const INVALID_REGEX: &str = "Invalid regex";
 pub const MATCH_CASE: &str = "Match case";
-pub const USE_REGEX: &str = "Regular expression";
+pub const USE_REGEX: &str =
+    "Regular expression – refer to groups as $1, or ${1} when letters follow";
 pub const PREVIOUS_MATCH: &str = "Previous match (Shift+Enter)";
 pub const NEXT_MATCH: &str = "Next match (Enter)";
 pub const CLOSE_FIND: &str = "Close (Esc)";
@@ -72,7 +73,12 @@ pub fn match_position(index: usize, count: usize) -> String {
 }
 
 pub fn toggle_replace() -> String {
-    format!("Toggle replace ({PRIMARY}H)")
+    // Cmd+H hides the app on macOS, so replace has another key there.
+    if cfg!(target_os = "macos") {
+        format!("Toggle replace ({PRIMARY}{ALT}F)")
+    } else {
+        format!("Toggle replace ({PRIMARY}H)")
+    }
 }
 
 pub fn replace_all_hint() -> String {

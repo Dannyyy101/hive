@@ -236,6 +236,31 @@ mod tests {
         assert_eq!(matcher.replacement_for(text, &(1..3), "x"), None);
     }
 
+    /// Pinned on purpose: `$1a` names a group "1a", which doesn't exist
+    /// and expands to nothing (the regex crate's rule; the find bar's
+    /// tooltip points to `${1}a`). Changing this means writing our own
+    /// expander.
+    #[test]
+    fn letters_after_a_group_number_need_braces() {
+        let regex = Query {
+            regex: true,
+            ..query(r"(\d)")
+        };
+        let matcher = regex.compile().unwrap().unwrap();
+        assert_eq!(
+            matcher.replacement_for("7", &(0..1), "$1a"),
+            Some(String::new())
+        );
+        assert_eq!(
+            matcher.replacement_for("7", &(0..1), "${1}a"),
+            Some("7a".to_string())
+        );
+        assert_eq!(
+            matcher.replacement_for("7", &(0..1), "$1 a"),
+            Some("7 a".to_string())
+        );
+    }
+
     #[test]
     fn plain_replacements_are_literal() {
         let matcher = query("a").compile().unwrap().unwrap();

@@ -14,7 +14,7 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, KeyBinding, MouseButton, Pixels, SharedString, Stateful,
-    UTF16Selection, Window, actions, canvas, div, prelude::*, px, rgb,
+    UTF16Selection, Window, actions, canvas, div, prelude::*, px, rgb, rgba,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -30,6 +30,8 @@ actions!(
         SwitchField,
         DeleteBack,
         Paste,
+        SelectAll,
+        DeleteWordBack,
         FocusQuery,
         ToggleReplace,
     ]
@@ -37,8 +39,23 @@ actions!(
 
 const KEY_CONTEXT: &str = "FindBar";
 
+/// Opens the bar with the replace field, or toggles that field. `Cmd+H`
+/// would be the system-wide "hide app" on macOS, so it's `Cmd+Alt+F`
+/// there, as in other editors.
+pub const REPLACE_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-alt-f"
+} else {
+    "ctrl-h"
+};
+
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some(KEY_CONTEXT);
+    // Word-wise deletion is alt on macOS, ctrl elsewhere (as in the editor).
+    let word = if cfg!(target_os = "macos") {
+        "alt"
+    } else {
+        "ctrl"
+    };
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, ctx),
         KeyBinding::new("enter", Confirm, ctx),
@@ -48,8 +65,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", SwitchField, ctx),
         KeyBinding::new("backspace", DeleteBack, ctx),
         KeyBinding::new("secondary-v", Paste, ctx),
+        KeyBinding::new("secondary-a", SelectAll, ctx),
+        KeyBinding::new(&format!("{word}-backspace"), DeleteWordBack, ctx),
         KeyBinding::new("secondary-f", FocusQuery, ctx),
-        KeyBinding::new("secondary-h", ToggleReplace, ctx),
+        KeyBinding::new(REPLACE_KEY, ToggleReplace, ctx),
     ]);
 }
 
@@ -81,37 +100,87 @@ enum FieldId {
     Replacement,
 }
 
-/// A single-line text field. The cursor always sits at the end.
+/// A single-line text field. The cursor always sits at the end; the only
+/// selection there is is all of the text.
 #[derive(Default)]
 struct Field {
     text: String,
     /// Text being composed by an IME; always a suffix of `text`.
     marked: Option<Range<usize>>,
+    /// The whole text is selected: typing replaces it, backspace clears it.
+    selected: bool,
 }
 
 impl Field {
-    /// Replaces the IME composition (if any) with `new_text`, marking it
-    /// as the new composition if asked. Line breaks and other control
-    /// characters are dropped: both fields are single-line.
+    fn select_all(&mut self) {
+        self.marked = None;
+        self.selected = !self.text.is_empty();
+    }
+
+    /// Removes the selected text, if all of it is selected. Returns
+    /// whether there was any.
+    fn take_selection(&mut self) -> bool {
+        if !std::mem::take(&mut self.selected) {
+            return false;
+        }
+        self.marked = None;
+        let had_text = !self.text.is_empty();
+        self.text.clear();
+        had_text
+    }
+
+    /// Replaces the selection or IME composition (if any) with
+    /// `new_text`, marking it as the new composition if asked. Only the
+    /// first line is taken (the fields are single-line); tabs are kept,
+    /// other control characters dropped.
     fn insert(&mut self, new_text: &str, mark: bool) {
+        self.take_selection();
         if let Some(marked) = self.marked.take() {
             self.text.truncate(marked.start);
         }
+        let line = new_text
+            .trim_start_matches(['\n', '\r'])
+            .split(['\n', '\r'])
+            .next()
+            .unwrap_or_default();
         let start = self.text.len();
         self.text
-            .extend(new_text.chars().filter(|c| !c.is_control()));
+            .extend(line.chars().filter(|&c| c == '\t' || !c.is_control()));
         if mark && self.text.len() > start {
             self.marked = Some(start..self.text.len());
         }
     }
 
-    /// Deletes the last grapheme; returns whether there was one.
+    /// Deletes the selection, or else the last grapheme. Returns whether
+    /// anything was deleted.
     fn delete_back(&mut self) -> bool {
+        if self.take_selection() {
+            return true;
+        }
         self.marked = None;
         let Some((index, _)) = self.text.grapheme_indices(true).next_back() else {
             return false;
         };
         self.text.truncate(index);
+        true
+    }
+
+    /// Deletes the selection, or else the last word and the whitespace
+    /// after it. Returns whether anything was deleted.
+    fn delete_word_back(&mut self) -> bool {
+        if self.take_selection() {
+            return true;
+        }
+        self.marked = None;
+        let trimmed = self.text.trim_end();
+        let start = trimmed
+            .split_word_bound_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        if start == self.text.len() {
+            return false;
+        }
+        self.text.truncate(start);
         true
     }
 }
@@ -158,13 +227,13 @@ impl FindBar {
     /// Searches for exactly `text` (e.g. the editor's selection), escaped
     /// if the query is a regular expression.
     pub fn search_for(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text = text.chars().filter(|c| !c.is_control()).collect::<String>();
-        self.query.text = if self.regex {
-            regex::escape(&text)
+        let text = if self.regex {
+            regex::escape(text)
         } else {
-            text
+            text.to_string()
         };
-        self.query.marked = None;
+        self.query = Field::default();
+        self.query.insert(&text, false);
         cx.notify();
     }
 
@@ -173,8 +242,12 @@ impl FindBar {
         cx.notify();
     }
 
-    pub fn focus(&self, window: &mut Window) {
+    /// Focuses the search field with its text selected, so typing starts
+    /// a new search.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query.select_all();
         window.focus(&self.query_focus);
+        cx.notify();
     }
 
     pub fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
@@ -240,18 +313,36 @@ impl FindBar {
         }
     }
 
-    fn switch_field(&mut self, _: &SwitchField, window: &mut Window, _: &mut Context<Self>) {
+    /// Tab: to the other field, with its text selected.
+    fn switch_field(&mut self, _: &SwitchField, window: &mut Window, cx: &mut Context<Self>) {
         if !self.replace_visible {
             return;
         }
-        match self.focused_field(window) {
-            FieldId::Query => window.focus(&self.replacement_focus),
-            FieldId::Replacement => window.focus(&self.query_focus),
-        }
+        let (field, focus) = match self.focused_field(window) {
+            FieldId::Query => (&mut self.replacement, &self.replacement_focus),
+            FieldId::Replacement => (&mut self.query, &self.query_focus),
+        };
+        field.select_all();
+        window.focus(focus);
+        cx.notify();
     }
 
     fn delete_back(&mut self, _: &DeleteBack, window: &mut Window, cx: &mut Context<Self>) {
         self.edit_field(window, cx, Field::delete_back);
+    }
+
+    fn delete_word_back(
+        &mut self,
+        _: &DeleteWordBack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_field(window, cx, Field::delete_word_back);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.field_mut(self.focused_field(window)).select_all();
+        cx.notify();
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -263,13 +354,14 @@ impl FindBar {
         }
     }
 
-    fn focus_query(&mut self, _: &FocusQuery, window: &mut Window, _: &mut Context<Self>) {
-        window.focus(&self.query_focus);
+    fn focus_query(&mut self, _: &FocusQuery, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
     }
 
     fn toggle_replace(&mut self, _: &ToggleReplace, window: &mut Window, cx: &mut Context<Self>) {
         self.replace_visible = !self.replace_visible;
         if self.replace_visible {
+            self.replacement.select_all();
             window.focus(&self.replacement_focus);
         } else {
             window.focus(&self.query_focus);
@@ -277,7 +369,7 @@ impl FindBar {
         cx.notify();
     }
 
-    fn toggle_option(&mut self, regex: bool, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_option(&mut self, regex: bool, cx: &mut Context<Self>) {
         if regex {
             self.regex = !self.regex;
         } else {
@@ -323,12 +415,42 @@ impl FindBar {
         .left_0()
         .size_full();
 
+        // Text and cursor, or the placeholder. With the trailing spacer and
+        // `justify_end`, short text sits at the left, and text longer than
+        // the field overflows on the left, keeping its end and the cursor
+        // in view.
+        let content = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .when(!field.text.is_empty(), |content| {
+                content.child(
+                    div()
+                        .when(field.selected && focused, |text| {
+                            text.bg(rgba(theme::SELECTION))
+                        })
+                        .child(SharedString::from(field.text.clone())),
+                )
+            })
+            .when(focused && !field.selected, |content| {
+                content.child(div().w(px(2.)).h(px(16.)).bg(rgb(theme::ACCENT)))
+            })
+            .when(field.text.is_empty(), |content| {
+                content.child(
+                    div()
+                        .pl_1()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(placeholder),
+                )
+            });
+
         let click_focus = focus.clone();
         div()
             .track_focus(focus)
             .relative()
             .flex()
             .items_center()
+            .justify_end()
             .w(px(300.))
             .h(px(28.))
             .px_2()
@@ -339,24 +461,18 @@ impl FindBar {
             .border_color(rgb(border))
             .rounded_md()
             .cursor(CursorStyle::IBeam)
-            .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                window.focus(&click_focus);
-            })
+            // A click puts the cursor at the end, dropping the selection.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.field_mut(id).selected = false;
+                    window.focus(&click_focus);
+                    cx.notify();
+                }),
+            )
             .child(input_target)
-            .when(!field.text.is_empty(), |row| {
-                row.child(div().child(SharedString::from(field.text.clone())))
-            })
-            .when(focused, |row| {
-                row.child(div().w(px(2.)).h(px(16.)).bg(rgb(theme::ACCENT)))
-            })
-            .when(field.text.is_empty(), |row| {
-                row.child(
-                    div()
-                        .pl_1()
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(placeholder),
-                )
-            })
+            .child(content)
+            .child(div().flex_1())
     }
 
     fn status_text(&self) -> Option<(String, u32)> {
@@ -467,6 +583,12 @@ impl EntityInputHandler for FindBar {
     fn unmark_text(&mut self, window: &mut Window, _: &mut Context<Self>) {
         self.field_mut(self.focused_field(window)).marked = None;
     }
+
+    // Both methods below ignore the range the platform asks to replace:
+    // the cursor is always at the end of the field, so text is appended
+    // (or replaces the selection or composition). Input sources that
+    // replace an earlier range (press-and-hold accents without marked
+    // text, text replacements) append instead.
 
     fn replace_text_in_range(
         &mut self,
@@ -609,6 +731,8 @@ impl Render for FindBar {
             .on_action(cx.listener(Self::switch_field))
             .on_action(cx.listener(Self::delete_back))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::delete_word_back))
             .on_action(cx.listener(Self::focus_query))
             .on_action(cx.listener(Self::toggle_replace))
             .flex()
@@ -631,10 +755,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fields_stay_single_line() {
+    fn fields_take_the_first_line_and_keep_tabs() {
         let mut field = Field::default();
-        field.insert("a\nb\tc", false);
-        assert_eq!(field.text, "abc");
+        field.insert("a\tb\nc", false);
+        assert_eq!(field.text, "a\tb");
+        field.text.clear();
+        field.insert("\r\nfoo\r\nbar", false);
+        assert_eq!(field.text, "foo");
+        field.insert("\u{7}x", false);
+        assert_eq!(field.text, "foox");
+    }
+
+    #[test]
+    fn typing_over_a_selected_field_replaces_it() {
+        let mut field = Field::default();
+        field.insert("foo", false);
+        field.select_all();
+        field.insert("b", false);
+        assert_eq!(field.text, "b");
+        field.insert("ar", false);
+        assert_eq!(field.text, "bar", "only the first input replaces");
+
+        field.select_all();
+        assert!(field.delete_back());
+        assert_eq!(field.text, "");
+        field.select_all();
+        assert!(!field.selected, "nothing to select");
+
+        // An IME composition starts over a selection, too.
+        field.insert("old", false);
+        field.select_all();
+        field.insert("か", true);
+        assert_eq!(
+            (field.text.as_str(), field.marked.clone()),
+            ("か", Some(0..3))
+        );
+    }
+
+    #[test]
+    fn delete_word_back_takes_the_last_word_and_trailing_space() {
+        let mut field = Field::default();
+        field.insert("foo bär  ", false);
+        assert!(field.delete_word_back());
+        assert_eq!(field.text, "foo ");
+        assert!(field.delete_word_back());
+        assert_eq!(field.text, "");
+        assert!(!field.delete_word_back());
     }
 
     #[test]
