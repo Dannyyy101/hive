@@ -1,0 +1,3 @@
+// Windows resources for hive.exe, compiled in by build.rs.
+// GPUI takes the window and taskbar icon from icon resource 1.
+1 ICON "hive.ico"
