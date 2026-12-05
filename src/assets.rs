@@ -18,10 +18,7 @@ const FILES: &[(&str, &[u8])] = &[
         "icons/github.svg",
         include_bytes!("../assets/icons/github.svg"),
     ),
-    (
-        "icons/settings.svg",
-        include_bytes!("../assets/icons/settings.svg"),
-    ),
+    ("icons/plus.svg", include_bytes!("../assets/icons/plus.svg")),
 ];
 
 pub struct Assets;
@@ -50,7 +47,7 @@ mod tests {
 
     #[test]
     fn every_icon_is_bundled() {
-        for icon in [Icon::Notes, Icon::Calendar, Icon::GitHub, Icon::Settings] {
+        for icon in [Icon::Notes, Icon::Calendar, Icon::GitHub, Icon::Plus] {
             let bytes = Assets.load(icon.path()).unwrap();
             assert!(bytes.is_some_and(|svg| svg.starts_with(b"<")), "{icon:?}");
         }

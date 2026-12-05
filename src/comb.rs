@@ -2,32 +2,29 @@
 //! each one holds and the empty grid fading out around them, tracks hover
 //! and reports clicks. Geometry lives in [`crate::honeycomb`].
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, EventEmitter, Hsla, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, Render, Task, Window, canvas, div,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, Render, Window, canvas, div,
     prelude::*, px, relative, rgb,
 };
 
 use crate::{
     honeycomb::{self, Layout, Tile},
-    module::{CellSize, Module},
+    module::{CellSize, Module, TileKind},
     theme,
 };
 
-/// Space kept free between the hub with its satellites and the window
-/// edge; the decoration may reach into it.
-const PADDING: Pixels = px(24.);
+/// Space kept free between the two rings around the center and the
+/// window edge; the decoration may reach into it.
+const PADDING: Pixels = px(8.);
 /// Outline width of a tile.
 const STROKE: Pixels = px(1.5);
+/// Dash and gap of the dashed outlines.
+const DASH: [Pixels; 2] = [px(6.), px(5.)];
 /// Width of the glow around a hovered tile; half of it shows outside.
 const GLOW: Pixels = px(10.);
-/// Placeholder tiles are drawn at this opacity.
-const PLACEHOLDER_OPACITY: f32 = 0.4;
-/// How often the summaries are redrawn while nothing else changes, so
-/// relative times ("edited 5 min ago") stay right.
-const REFRESH: Duration = Duration::from_secs(30);
 
 pub enum CombEvent {
     /// A tile holding a module was clicked.
@@ -44,28 +41,18 @@ pub struct Comb {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Index into `tiles` of the one under the pointer.
     hovered: Option<usize>,
-    _refresh: Task<()>,
 }
 
 impl EventEmitter<CombEvent> for Comb {}
 
 impl Comb {
-    pub fn new(tiles: Vec<(Tile, Rc<dyn Module>)>, cx: &mut Context<Self>) -> Self {
+    pub fn new(tiles: Vec<(Tile, Rc<dyn Module>)>) -> Self {
         let occupied: Vec<Tile> = tiles.iter().map(|(tile, _)| *tile).collect();
-        let refresh = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(REFRESH).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        });
         Self {
             tiles: tiles.into(),
             decoration: honeycomb::decoration(&occupied).into(),
             bounds: Rc::default(),
             hovered: None,
-            _refresh: refresh,
         }
     }
 
@@ -98,15 +85,6 @@ impl Comb {
     }
 }
 
-/// What a tile of this size is meant to show, given enough room.
-fn nominal_size(tile: Tile) -> CellSize {
-    if tile.size >= 3 {
-        CellSize::Large
-    } else {
-        CellSize::Medium
-    }
-}
-
 /// `color` (`0xRRGGBB`) at `opacity`.
 fn faded(color: u32, opacity: f32) -> Hsla {
     Hsla::from(rgb(color)).opacity(opacity)
@@ -125,7 +103,7 @@ fn layout_summaries(
         let room = layout.content_box(*tile);
         // Too small even for the icon: leave the tile blank rather than
         // let the icon spill over its outline.
-        let Some(size) = CellSize::fit(nominal_size(*tile), room.size) else {
+        let Some(size) = CellSize::fit(room.size) else {
             continue;
         };
         let mut summary = div()
@@ -137,9 +115,6 @@ fn layout_summaries(
             .text_center()
             .line_height(relative(1.25))
             .text_color(rgb(theme::TEXT))
-            .when(module.is_placeholder(), |this| {
-                this.opacity(PLACEHOLDER_OPACITY)
-            })
             .child(module.summary(size, cx))
             .into_any_element();
         summary.prepaint_as_root(
@@ -153,49 +128,57 @@ fn layout_summaries(
     summaries
 }
 
-/// Fills (`stroke` = `None`) or outlines `tile`.
-fn paint_tile(
-    layout: &Layout,
-    tile: Tile,
-    stroke: Option<Pixels>,
-    color: Hsla,
-    window: &mut Window,
-) {
-    let corners = layout.corners(tile);
-    let mut path = match stroke {
-        Some(width) => PathBuilder::stroke(width),
-        None => PathBuilder::fill(),
+/// How to paint a tile's shape.
+enum Brush {
+    Fill,
+    Stroke(Pixels),
+    Dashed,
+}
+
+fn paint_tile(layout: &Layout, tile: Tile, brush: Brush, color: Hsla, window: &mut Window) {
+    let mut path = match brush {
+        Brush::Fill => PathBuilder::fill(),
+        Brush::Stroke(width) => PathBuilder::stroke(width),
+        Brush::Dashed => PathBuilder::stroke(STROKE).dash_array(&DASH),
     };
-    path.add_polygon(&corners, true);
+    path.add_polygon(&layout.corners(tile), true);
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
     }
 }
 
-/// A tile holding a working module: a little lighter than the background,
-/// with a trace of the module's tint, glowing in it when hovered.
-fn paint_module_tile(layout: &Layout, tile: Tile, tint: u32, hovered: bool, window: &mut Window) {
-    if hovered {
-        // The fill painted next covers the inner half.
-        paint_tile(layout, tile, Some(GLOW), faded(tint, 0.25), window);
+/// A tile holding `module`, brighter when `hovered`.
+fn paint_module_tile(
+    layout: &Layout,
+    tile: Tile,
+    module: &dyn Module,
+    hovered: bool,
+    window: &mut Window,
+) {
+    match module.kind() {
+        // Filled, outlined in the module's tint; glowing in it on hover.
+        TileKind::Ready => {
+            let tint = module.tint();
+            if hovered {
+                // The fill painted next covers the inner half.
+                paint_tile(layout, tile, Brush::Stroke(GLOW), faded(tint, 0.25), window);
+            }
+            paint_tile(layout, tile, Brush::Fill, rgb(theme::TILE).into(), window);
+            let outline = faded(tint, if hovered { 1.0 } else { 0.55 });
+            paint_tile(layout, tile, Brush::Stroke(STROKE), outline, window);
+        }
+        // Only a dashed outline: there, but not yet usable.
+        TileKind::ComingSoon => {
+            let outline = faded(theme::TEXT_MUTED, if hovered { 0.7 } else { 0.4 });
+            paint_tile(layout, tile, Brush::Dashed, outline, window);
+        }
+        // Filled like a working tile, dashed like a free one.
+        TileKind::Add => {
+            paint_tile(layout, tile, Brush::Fill, rgb(theme::TILE).into(), window);
+            let outline = faded(theme::TEXT_MUTED, if hovered { 0.8 } else { 0.45 });
+            paint_tile(layout, tile, Brush::Dashed, outline, window);
+        }
     }
-    paint_tile(layout, tile, None, rgb(theme::TILE).into(), window);
-    let wash = faded(tint, if hovered { 0.06 } else { 0.015 });
-    paint_tile(layout, tile, None, wash, window);
-    let outline = rgb(if hovered { tint } else { theme::TILE_BORDER });
-    paint_tile(layout, tile, Some(STROKE), outline.into(), window);
-}
-
-/// A placeholder's tile: dimmed, grey even when hovered.
-fn paint_placeholder_tile(layout: &Layout, tile: Tile, hovered: bool, window: &mut Window) {
-    let fill = faded(theme::TILE, PLACEHOLDER_OPACITY);
-    paint_tile(layout, tile, None, fill, window);
-    let outline = if hovered {
-        faded(theme::TEXT_MUTED, 0.6)
-    } else {
-        faded(theme::TILE_BORDER, PLACEHOLDER_OPACITY)
-    };
-    paint_tile(layout, tile, Some(STROKE), outline, window);
 }
 
 impl Render for Comb {
@@ -225,17 +208,13 @@ impl Render for Comb {
                             for (cell, opacity) in decoration.iter() {
                                 if layout.bounds(*cell).intersects(&b) {
                                     let color = faded(theme::TILE_BORDER, *opacity);
-                                    paint_tile(&layout, *cell, Some(STROKE), color, window);
+                                    let brush = Brush::Stroke(STROKE);
+                                    paint_tile(&layout, *cell, brush, color, window);
                                 }
                             }
                             for (i, (tile, module)) in tiles.iter().enumerate() {
                                 let is_hovered = hovered == Some(i);
-                                if module.is_placeholder() {
-                                    paint_placeholder_tile(&layout, *tile, is_hovered, window);
-                                } else {
-                                    let tint = module.tint();
-                                    paint_module_tile(&layout, *tile, tint, is_hovered, window);
-                                }
+                                paint_module_tile(&layout, *tile, &**module, is_hovered, window);
                             }
                         });
                         for summary in &mut summaries {
@@ -255,22 +234,14 @@ mod tests {
     use gpui::{Modifiers, SharedString, TestAppContext, VisualTestContext};
 
     use super::*;
-    use crate::{
-        honeycomb::{HUB, HUB_UP},
-        module::Icon,
-        placeholder::Placeholder,
-    };
+    use crate::{honeycomb::CENTER, module::Icon, placeholder::Placeholder};
 
     #[gpui::test]
     fn only_tiles_with_a_module_open(cx: &mut TestAppContext) {
         let (comb, cx) = cx.add_window_view(|_, cx| {
-            let module: Rc<dyn Module> = Rc::new(Placeholder::new(
-                "Test",
-                Icon::Calendar,
-                theme::TINT_CALENDAR,
-                cx,
-            ));
-            Comb::new(vec![(HUB, module)], cx)
+            let module: Rc<dyn Module> =
+                Rc::new(Placeholder::coming_soon("Test", Icon::Calendar, cx));
+            Comb::new(vec![(CENTER, module)])
         });
         let opened = Rc::new(RefCell::new(Vec::new()));
         let events = opened.clone();
@@ -291,14 +262,14 @@ mod tests {
             })
         };
 
-        // A free place next to the hub is decoration: no hover, no click.
-        let empty = center(HUB_UP, cx);
+        // A free place next to it is decoration: no hover, no click.
+        let empty = center(Tile::new(0, -1), cx);
         cx.simulate_mouse_move(empty, None, Modifiers::none());
         assert_eq!(comb.read_with(cx, |comb, _| comb.hovered), None);
         cx.simulate_click(empty, Modifiers::none());
         assert!(opened.borrow().is_empty());
 
-        let hub = center(HUB, cx);
+        let hub = center(CENTER, cx);
         cx.simulate_mouse_move(hub, None, Modifiers::none());
         assert_eq!(comb.read_with(cx, |comb, _| comb.hovered), Some(0));
         cx.simulate_click(hub, Modifiers::none());

@@ -46,13 +46,13 @@ incremental.
 | `src/main.rs`   | `Application` setup, opens the window              |
 | `src/app.rs`    | `Hive` root view: the comb, the module on screen, palette and quitting |
 | `src/comb.rs`   | Honeycomb screen: tiles with module summaries, fading grid, hover, clicks |
-| `src/module.rs` | `Module` trait: name, icon, tint, summary per tile size, full view |
+| `src/module.rs` | `Module` trait: name, icon, tint, tile kind, summary, full view |
 | `src/notes.rs`  | Notes module: editor and preview, file operations, changes on disk |
-| `src/placeholder.rs` | Stand-in module for cells whose module is still to come |
+| `src/placeholder.rs` | Tiles without a module yet: “coming soon” and “+” |
 | `src/editor.rs` | Multi-line text editor (wrapping, selection, IME)  |
 | `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
 | `src/search.rs` | Plain and regex search, replacements, match navigation |
-| `src/honeycomb.rs` | Axial hex grid: tiles (1×, 3×), fixed gap, scaling, hit testing |
+| `src/honeycomb.rs` | Axial hex grid of equal tiles: fixed gap, fading decoration, scaling, hit testing |
 | `src/palette.rs` | Command palette (file finder, commands)          |
 | `src/workspace.rs` | File listing, fuzzy matching, path checks       |
 | `src/text.rs`   | UTF-8 ↔ UTF-16 offset conversion                   |

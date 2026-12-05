@@ -1,5 +1,5 @@
-//! Stand-in for a module that doesn't exist yet: it has a tile, a name and
-//! an icon, and opens to a page saying it is coming. The comb dims it.
+//! Tiles without a working module behind them: modules still to come, and
+//! the place to add one. Each opens to a page saying what's coming.
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Render, SharedString,
@@ -7,30 +7,57 @@ use gpui::{
 };
 
 use crate::{
-    module::{self, CellSize, Icon, Module},
+    module::{self, CellSize, Icon, Module, TileKind},
     theme, ui_text,
 };
 
 pub struct Placeholder {
     name: SharedString,
     icon: Icon,
-    /// The color the module will have once it's built.
-    tint: u32,
+    kind: TileKind,
     page: Entity<Page>,
 }
 
 impl Placeholder {
-    pub fn new(name: impl Into<SharedString>, icon: Icon, tint: u32, cx: &mut App) -> Self {
-        let name = name.into();
+    /// A module that isn't built yet.
+    pub fn coming_soon(name: impl Into<SharedString>, icon: Icon, cx: &mut App) -> Self {
+        Self::new(
+            name.into(),
+            icon,
+            TileKind::ComingSoon,
+            ui_text::PLACEHOLDER_HINT,
+            cx,
+        )
+    }
+
+    /// The "+" tile; choosing what goes where comes with the settings.
+    pub fn add_module(cx: &mut App) -> Self {
+        Self::new(
+            ui_text::ADD_MODULE.into(),
+            Icon::Plus,
+            TileKind::Add,
+            ui_text::ADD_MODULE_HINT,
+            cx,
+        )
+    }
+
+    fn new(
+        name: SharedString,
+        icon: Icon,
+        kind: TileKind,
+        hint: &'static str,
+        cx: &mut App,
+    ) -> Self {
         let page = cx.new(|cx| Page {
             name: name.clone(),
             icon,
+            hint,
             focus_handle: cx.focus_handle(),
         });
         Self {
             name,
             icon,
-            tint,
+            kind,
             page,
         }
     }
@@ -46,21 +73,24 @@ impl Module for Placeholder {
     }
 
     fn tint(&self) -> u32 {
-        self.tint
+        theme::TEXT_MUTED
     }
 
-    fn is_placeholder(&self) -> bool {
-        true
+    fn kind(&self) -> TileKind {
+        self.kind
     }
 
     fn summary(&self, size: CellSize, _: &App) -> AnyElement {
-        match size {
-            CellSize::Small => module::small(self.icon, theme::TEXT_MUTED, None),
-            CellSize::Medium | CellSize::Large => module::medium(
+        match (self.kind, size) {
+            // "+" says it all.
+            (TileKind::Add, _) => module::small(self.icon, theme::TEXT, None),
+            (_, CellSize::Small) => module::small(self.icon, theme::TEXT_MUTED, None),
+            (_, CellSize::Medium) => module::medium(
                 self.icon,
                 theme::TEXT_MUTED,
                 self.name.clone(),
-                Some(ui_text::COMING_SOON.into()),
+                theme::TEXT_MUTED,
+                None,
             ),
         }
     }
@@ -71,10 +101,11 @@ impl Module for Placeholder {
     }
 }
 
-/// The full view: icon, name and a note that the module is coming.
+/// The full view: icon, name and what's coming.
 struct Page {
     name: SharedString,
     icon: Icon,
+    hint: &'static str,
     focus_handle: FocusHandle,
 }
 
@@ -106,7 +137,7 @@ impl Render for Page {
                         div()
                             .text_sm()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child(ui_text::PLACEHOLDER_HINT),
+                            .child(self.hint),
                     ),
             )
     }

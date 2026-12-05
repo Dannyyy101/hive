@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::{
     comb::{Comb, CombEvent},
-    honeycomb::{HUB, HUB_DOWN, HUB_DOWN_LEFT, HUB_DOWN_RIGHT, Tile},
+    honeycomb::{CENTER, DOWN, Tile, UP_LEFT, UP_RIGHT},
     module::{BackToComb, Icon, Module},
     notes::{Notes, NotesEvent},
     palette::{Mode, Palette, PaletteEvent},
@@ -70,39 +70,24 @@ impl Hive {
         let notes = cx.new(|cx| Notes::new(root, window, cx));
 
         // Which module lives in which tile; settings (#16) will make this
-        // configurable. Modules still to come stay below the hub, out of
-        // the way, until they work.
+        // configurable.
         let modules: Vec<(Tile, Rc<dyn Module>)> = vec![
-            (HUB, Rc::new(notes.clone())),
+            (CENTER, Rc::new(notes.clone())),
             (
-                HUB_DOWN_LEFT,
-                Rc::new(Placeholder::new(
-                    ui_text::GITHUB,
-                    Icon::GitHub,
-                    theme::TINT_GITHUB,
-                    cx,
-                )),
+                UP_LEFT,
+                Rc::new(Placeholder::coming_soon(ui_text::GITHUB, Icon::GitHub, cx)),
             ),
             (
-                HUB_DOWN,
-                Rc::new(Placeholder::new(
-                    ui_text::SETTINGS,
-                    Icon::Settings,
-                    theme::TINT_SETTINGS,
-                    cx,
-                )),
-            ),
-            (
-                HUB_DOWN_RIGHT,
-                Rc::new(Placeholder::new(
+                UP_RIGHT,
+                Rc::new(Placeholder::coming_soon(
                     ui_text::CALENDAR,
                     Icon::Calendar,
-                    theme::TINT_CALENDAR,
                     cx,
                 )),
             ),
+            (DOWN, Rc::new(Placeholder::add_module(cx))),
         ];
-        let comb = cx.new(|cx| Comb::new(modules, cx));
+        let comb = cx.new(|_| Comb::new(modules));
 
         let subscriptions = vec![
             cx.subscribe_in(&comb, window, |this, _, event, window, cx| match event {
@@ -394,7 +379,7 @@ mod tests {
     fn escape_leaves_a_placeholder_for_the_comb(cx: &mut TestAppContext) {
         let (hive, cx) = hive(cx);
         hive.update_in(cx, |hive, window, cx| {
-            let module = Rc::new(Placeholder::new("Test", Icon::Calendar, 0, cx));
+            let module = Rc::new(Placeholder::coming_soon("Test", Icon::Calendar, cx));
             hive.open_module(module, window, cx);
         });
         cx.run_until_parked();

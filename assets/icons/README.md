@@ -1,12 +1,12 @@
 # Icons
 
-| File          | Source                                              | License                      |
-| ------------- | --------------------------------------------------- | ---------------------------- |
-| `notes.svg`    | Lucide `notebook-pen` (lucide-static 0.468.0)      | ISC, see `LICENSE-lucide`    |
-| `calendar.svg` | Lucide `calendar` (lucide-static 0.468.0)          | ISC, see `LICENSE-lucide`    |
-| `settings.svg` | Lucide `settings` (lucide-static 0.468.0)          | ISC, see `LICENSE-lucide`    |
-| `github.svg`   | Octicons `mark-github-24` (@primer/octicons 19.14.0) | MIT, see `LICENSE-octicons` |
+24 × 24 outlines with stroke width 2, so they match each other.
 
-New icons should come from Lucide (24 × 24, stroke width 2) so they match;
-the GitHub mark is the one exception. They are compiled into the binary by
-`src/assets.rs`.
+| File           | Source                                         | License                   |
+| -------------- | ---------------------------------------------- | ------------------------- |
+| `notes.svg`    | Tabler `notebook` (@tabler/icons 3.55.0)       | MIT, see `LICENSE-tabler` |
+| `calendar.svg` | Lucide `calendar-1` (lucide-static 1.88.0)     | ISC, see `LICENSE-lucide` |
+| `github.svg`   | Lucide `github` (lucide-static 0.468.0; brand icons were dropped later) | ISC, see `LICENSE-lucide` |
+| `plus.svg`     | Lucide `plus` (lucide-static 1.88.0)           | ISC, see `LICENSE-lucide` |
+
+They are compiled into the binary by `src/assets.rs`.

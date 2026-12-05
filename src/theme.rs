@@ -25,16 +25,14 @@ pub const MATCH: u32 = (TEXT_MUTED << 8) | 0x38;
 /// Behind the find match Enter goes to next, while it isn't selected.
 pub const MATCH_ACTIVE: u32 = (ACCENT << 8) | 0x28;
 
-/// Comb tiles holding a module: a small step lighter than the background,
-/// enough to stand apart from the decorative grid around them.
-pub const TILE: u32 = 0x1a1c24;
+/// Filled comb tiles (working modules, "+"): a step lighter than the
+/// background.
+pub const TILE: u32 = 0x1c1f26;
+/// Outlines of the decorative grid, faded further out.
 pub const TILE_BORDER: u32 = 0x363a4a;
 
-// Each module's own color, for its icon and its tile's tint and glow.
+/// The notes' own color, for their icon, outline and glow.
 pub const TINT_NOTES: u32 = ACCENT;
-pub const TINT_CALENDAR: u32 = 0x6ea8fe;
-pub const TINT_GITHUB: u32 = 0xa98bf5;
-pub const TINT_SETTINGS: u32 = 0x5fc4b0;
 
 /// The palette in the shape the Typst preview takes it.
 pub fn preview_colors() -> typst_gpui::Colors {
