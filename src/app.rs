@@ -4,9 +4,9 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyView, App, ClickEvent, Context, Entity, FocusHandle, Focusable as _, KeyBinding,
-    MouseButton, PromptButton, PromptLevel, Render, SharedString, Subscription, Task, Window,
-    actions, div, prelude::*, px, rgb,
+    App, ClickEvent, Context, Entity, FocusHandle, Focusable as _, KeyBinding, MouseButton,
+    PromptButton, PromptLevel, Render, SharedString, Subscription, Task, Window, actions, div,
+    prelude::*, px, rgb,
 };
 
 use crate::{
@@ -39,10 +39,7 @@ pub fn bind_keys(cx: &mut App) {
 enum Screen {
     Comb,
     /// A module's full view.
-    Module {
-        module: Rc<dyn Module>,
-        view: AnyView,
-    },
+    Module(Rc<dyn Module>),
 }
 
 /// The window's root view: decides which screen is shown, moves focus
@@ -54,6 +51,8 @@ pub struct Hive {
     /// The module in the hub. Besides being a module it handles the
     /// palette's file operations, saving and the unsaved-changes check.
     notes: Entity<Notes>,
+    /// The same notes as the module in the comb's center.
+    notes_module: Rc<dyn Module>,
     /// The open palette and our subscription to it.
     palette: Option<(Entity<Palette>, Subscription)>,
     /// Feedback for the last file operation (errors, confirmations).
@@ -68,11 +67,12 @@ pub struct Hive {
 impl Hive {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let notes = cx.new(|cx| Notes::new(root, window, cx));
+        let notes_module: Rc<dyn Module> = Rc::new(notes.clone());
 
         // Which module lives in which tile; settings (#16) will make this
         // configurable.
         let modules: Vec<(Tile, Rc<dyn Module>)> = vec![
-            (CENTER, Rc::new(notes.clone())),
+            (CENTER, notes_module.clone()),
             (
                 UP_LEFT,
                 Rc::new(Placeholder::coming_soon(ui_text::GITHUB, Icon::GitHub, cx)),
@@ -94,7 +94,8 @@ impl Hive {
                 CombEvent::Open(module) => this.open_module(module.clone(), window, cx),
             }),
             cx.subscribe_in(&notes, window, Self::on_notes_event),
-            // The comb's live view of the notes follows their changes.
+            // The badge of unsaved files in the comb follows the notes (the
+            // comb reads them while painting, which GPUI doesn't track).
             cx.observe(&notes, |_, _, cx| cx.notify()),
         ];
 
@@ -118,6 +119,7 @@ impl Hive {
             screen: Screen::Comb,
             comb,
             notes,
+            notes_module,
             palette: None,
             notice,
             close_prompt: None,
@@ -137,21 +139,21 @@ impl Hive {
     }
 
     fn open_module(&mut self, module: Rc<dyn Module>, window: &mut Window, cx: &mut Context<Self>) {
-        let view = module.open(window, cx);
-        self.screen = Screen::Module { module, view };
+        module.focus(window, cx);
+        self.screen = Screen::Module(module);
         self.comb.update(cx, |comb, cx| comb.clear_hover(cx));
         cx.notify();
     }
 
     fn on_notes_event(
         &mut self,
-        notes: &Entity<Notes>,
+        _: &Entity<Notes>,
         event: &NotesEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            NotesEvent::Show => self.open_module(Rc::new(notes.clone()), window, cx),
+            NotesEvent::Show => self.open_module(self.notes_module.clone(), window, cx),
             NotesEvent::Notice(message) => self.notify_user(message.clone(), cx),
             NotesEvent::AskSavePath => self.open_palette(Mode::SaveAs, window, cx),
         }
@@ -184,9 +186,9 @@ impl Hive {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
-        match &mut self.screen {
+        match &self.screen {
             Screen::Comb => window.focus(&self.focus_handle),
-            Screen::Module { module, view } => *view = module.open(window, cx),
+            Screen::Module(module) => module.focus(window, cx),
         }
         cx.notify();
     }
@@ -224,7 +226,14 @@ impl Hive {
         });
     }
 
+    /// Saves the open note, from the comb or the notes; on another
+    /// module's screen there is nothing of the notes to save.
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Module(module) = &self.screen
+            && !Rc::ptr_eq(module, &self.notes_module)
+        {
+            return;
+        }
         self.notes.update(cx, |notes, cx| notes.save_file(cx));
     }
 
@@ -289,7 +298,7 @@ impl Render for Hive {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen = match &self.screen {
             Screen::Comb => self.comb.clone().into_any_element(),
-            Screen::Module { view, .. } => view.clone().into_any_element(),
+            Screen::Module(module) => module.view().into_any_element(),
         };
         let palette = self.palette.as_ref().map(|(palette, _)| palette.clone());
 
@@ -353,36 +362,54 @@ impl Render for Hive {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, TestAppContext, VisualTestContext};
+    use tempfile::TempDir;
 
     use super::*;
     use crate::{editor, find_bar, palette};
 
-    fn hive(cx: &mut TestAppContext) -> (Entity<Hive>, &mut VisualTestContext) {
+    /// Hive on a fresh, empty workspace folder, which lives (and is
+    /// watched) as long as the returned `TempDir`.
+    fn hive(cx: &mut TestAppContext) -> (TempDir, Entity<Hive>, &mut VisualTestContext) {
         cx.update(|cx| {
             editor::bind_keys(cx);
             palette::bind_keys(cx);
             find_bar::bind_keys(cx);
             bind_keys(cx);
         });
-        let root = std::env::temp_dir().join(format!("hive-app-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let (hive, cx) = cx.add_window_view(move |window, cx| Hive::new(root, window, cx));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        let (hive, cx) = cx.add_window_view(move |window, cx| Hive::new(path, window, cx));
         cx.run_until_parked();
-        (hive, cx)
+        (root, hive, cx)
     }
 
     fn on_comb(hive: &Entity<Hive>, cx: &mut VisualTestContext) -> bool {
         hive.read_with(cx, |hive, _| matches!(hive.screen, Screen::Comb))
     }
 
+    fn open(hive: &Entity<Hive>, module: Rc<dyn Module>, cx: &mut VisualTestContext) {
+        hive.update_in(cx, |hive, window, cx| hive.open_module(module, window, cx));
+        cx.run_until_parked();
+    }
+
+    fn open_notes(hive: &Entity<Hive>, cx: &mut VisualTestContext) {
+        let notes = hive.read_with(cx, |hive, _| hive.notes_module.clone());
+        open(hive, notes, cx);
+    }
+
+    fn open_placeholder(hive: &Entity<Hive>, cx: &mut VisualTestContext) {
+        let placeholder = cx.update(|_, cx| Placeholder::coming_soon("Test", Icon::Calendar, cx));
+        open(hive, Rc::new(placeholder), cx);
+    }
+
+    fn palette_open(hive: &Entity<Hive>, cx: &mut VisualTestContext) -> bool {
+        hive.read_with(cx, |hive, _| hive.palette.is_some())
+    }
+
     #[gpui::test]
     fn escape_leaves_a_placeholder_for_the_comb(cx: &mut TestAppContext) {
-        let (hive, cx) = hive(cx);
-        hive.update_in(cx, |hive, window, cx| {
-            let module = Rc::new(Placeholder::coming_soon("Test", Icon::Calendar, cx));
-            hive.open_module(module, window, cx);
-        });
-        cx.run_until_parked();
+        let (_root, hive, cx) = hive(cx);
+        open_placeholder(&hive, cx);
         assert!(!on_comb(&hive, cx));
 
         cx.simulate_keystrokes("escape");
@@ -391,12 +418,8 @@ mod tests {
 
     #[gpui::test]
     fn notes_keep_their_text_when_left_with_escape(cx: &mut TestAppContext) {
-        let (hive, cx) = hive(cx);
-        hive.update_in(cx, |hive, window, cx| {
-            let notes = Rc::new(hive.notes.clone());
-            hive.open_module(notes, window, cx);
-        });
-        cx.run_until_parked();
+        let (_root, hive, cx) = hive(cx);
+        open_notes(&hive, cx);
 
         cx.simulate_input("hello");
         cx.simulate_keystrokes("escape");
@@ -405,5 +428,25 @@ mod tests {
 
         let unsaved = hive.read_with(cx, |hive, cx| hive.notes.read(cx).unsaved_documents(cx));
         assert_eq!(unsaved, vec![ui_text::UNTITLED.to_string()]);
+    }
+
+    #[gpui::test]
+    fn save_belongs_to_the_notes_not_other_modules(cx: &mut TestAppContext) {
+        let (_root, hive, cx) = hive(cx);
+        open_notes(&hive, cx);
+        cx.simulate_input("hello");
+
+        // Another module on screen: the untitled note is none of its
+        // business, so no "save as" pops up over it.
+        open_placeholder(&hive, cx);
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        assert!(!palette_open(&hive, cx));
+
+        // In the notes, saving the untitled text asks for a path.
+        open_notes(&hive, cx);
+        cx.simulate_keystrokes("secondary-s");
+        cx.run_until_parked();
+        assert!(palette_open(&hive, cx));
     }
 }

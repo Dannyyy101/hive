@@ -15,7 +15,7 @@ use typst_gpui::Preview;
 
 use crate::{
     editor::{Editor, EditorEvent},
-    module::{self, BackToComb, CellSize, Icon, Module},
+    module::{self, BackToComb, Detail, Icon, Module},
     project::{DiskChange, Document, FileError, Project, RelPath, SaveMode},
     theme, ui_text,
     watcher::Watcher,
@@ -229,6 +229,12 @@ impl Notes {
 
     // --- Quitting ------------------------------------------------------------
 
+    /// Number of [`Notes::unsaved_documents`], without collecting names.
+    pub fn unsaved_count(&self, cx: &App) -> usize {
+        let open_dirty = self.editor.read(cx).document().buffer.is_dirty();
+        self.project.unsaved_count() + usize::from(open_dirty)
+    }
+
     /// Files with unsaved changes: the open one (also untitled) and parked
     /// ones.
     pub fn unsaved_documents(&self, cx: &App) -> Vec<String> {
@@ -340,20 +346,23 @@ impl Module for Entity<Notes> {
         theme::TINT_NOTES
     }
 
-    fn summary(&self, size: CellSize, cx: &App) -> AnyElement {
-        let unsaved = self.read(cx).unsaved_documents(cx).len();
+    fn summary(&self, detail: Detail, cx: &App) -> AnyElement {
+        let unsaved = self.read(cx).unsaved_count(cx);
         let badge = (unsaved > 0).then(|| unsaved.to_string().into());
-        match size {
-            CellSize::Small => module::small(self.icon(), self.tint(), badge),
-            CellSize::Medium => {
-                module::medium(self.icon(), self.tint(), self.name(), theme::TEXT, badge)
+        match detail {
+            Detail::Icon => module::icon_only(self.icon(), self.tint(), badge),
+            Detail::IconAndName => {
+                module::icon_and_name(self.icon(), self.tint(), self.name(), theme::TEXT, badge)
             }
         }
     }
 
-    fn open(&self, window: &mut Window, cx: &mut App) -> AnyView {
-        window.focus(&self.read(cx).editor.focus_handle(cx));
+    fn view(&self) -> AnyView {
         self.clone().into()
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.read(cx).editor.focus_handle(cx));
     }
 }
 

@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::{
     honeycomb::{self, Layout, Tile},
-    module::{CellSize, Module, TileKind},
+    module::{self, Detail, Module, TileKind},
     theme,
 };
 
@@ -98,12 +98,19 @@ fn layout_summaries(
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
+    let name_size = module::NAME_SIZE.to_pixels(window.rem_size());
     let mut summaries = Vec::new();
     for (tile, module) in tiles {
         let room = layout.content_box(*tile);
         // Too small even for the icon: leave the tile blank rather than
         // let the icon spill over its outline.
-        let Some(size) = CellSize::fit(room.size) else {
+        let name = module.name();
+        let run = window.text_style().to_run(name.len());
+        let name_width = window
+            .text_system()
+            .shape_line(name, name_size, &[run], None)
+            .width;
+        let Some(detail) = Detail::fit(room.size, name_width, name_size) else {
             continue;
         };
         let mut summary = div()
@@ -113,9 +120,9 @@ fn layout_summaries(
             .items_center()
             .justify_center()
             .text_center()
-            .line_height(relative(1.25))
+            .line_height(relative(module::LINE_HEIGHT))
             .text_color(rgb(theme::TEXT))
-            .child(module.summary(size, cx))
+            .child(module.summary(detail, cx))
             .into_any_element();
         summary.prepaint_as_root(
             room.origin,

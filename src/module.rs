@@ -2,12 +2,12 @@
 //! tile and a full view once the tile is clicked.
 //!
 //! The summary depends on the room its tile has: normally the module's
-//! icon and name, in small windows only the icon. [`small`] and [`medium`]
-//! draw both the same way for every module.
+//! icon and name, in small windows only the icon. [`icon_only`] and
+//! [`icon_and_name`] draw both the same way for every module.
 
 use gpui::{
-    AnyElement, AnyView, App, Pixels, SharedString, Size, Svg, Window, actions, div, prelude::*,
-    px, rgb, svg,
+    AnyElement, AnyView, App, Pixels, Rems, SharedString, Size, Svg, Window, actions, div,
+    prelude::*, px, rgb, size, svg,
 };
 
 use crate::{theme, ui_text};
@@ -34,14 +34,16 @@ pub trait Module {
         TileKind::Ready
     }
 
-    /// Content of the tile, for the room it has. Called on every frame the
-    /// comb is drawn, so it should be cheap.
-    fn summary(&self, size: CellSize, cx: &App) -> AnyElement;
+    /// Content of the tile, in as much `detail` as it has room for. Called
+    /// on every frame the comb is drawn, so it should be cheap.
+    fn summary(&self, detail: Detail, cx: &App) -> AnyElement;
 
-    /// The full view, shown in place of the comb after a click. Moves focus
-    /// into it. Called again to give focus back (e.g. after the palette), so
-    /// it must return the same view every time rather than a fresh one.
-    fn open(&self, window: &mut Window, cx: &mut App) -> AnyView;
+    /// The full view, shown in place of the comb after a click.
+    fn view(&self) -> AnyView;
+
+    /// Moves focus into [`Module::view`]: when it is opened, and again when
+    /// something on top of it (the palette) closes.
+    fn focus(&self, window: &mut Window, cx: &mut App);
 }
 
 /// How a tile looks in the comb.
@@ -85,50 +87,53 @@ impl Icon {
     }
 }
 
-/// How much a tile shows; ordered from least to most.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CellSize {
+/// How much a tile shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
     /// Icon, maybe with a badge.
-    Small,
-    /// Icon and name.
-    Medium,
-}
-
-impl CellSize {
-    /// Room a presentation needs so its text is neither cut off nor
-    /// overflowing the tile.
-    fn min_room(self) -> Size<Pixels> {
-        let (width, height) = match self {
-            CellSize::Small => (24., 24.),
-            CellSize::Medium => (64., 44.),
-        };
-        Size::new(px(width), px(height))
-    }
-
-    /// The largest presentation that fits into `room`; `None` if not even
-    /// the icon does.
-    pub fn fit(room: Size<Pixels>) -> Option<CellSize> {
-        [CellSize::Medium, CellSize::Small]
-            .into_iter()
-            .find(|size| {
-                let min = size.min_room();
-                room.width >= min.width && room.height >= min.height
-            })
-    }
+    Icon,
+    /// Icon and name below it.
+    IconAndName,
 }
 
 /// Size of the icon in a tile.
 const ICON: Pixels = px(22.);
+/// Between icon and name.
+const ICON_GAP: Pixels = px(4.);
+/// Font size of the name in a tile.
+pub const NAME_SIZE: Rems = Rems(0.875);
+/// Line height in tiles, relative to the font size.
+pub const LINE_HEIGHT: f32 = 1.25;
 
-/// The small presentation: the icon in `color`, with `badge` (e.g. a
-/// count) at its upper right.
-pub fn small(icon: Icon, color: u32, badge: Option<SharedString>) -> AnyElement {
+impl Detail {
+    /// The most detail that fits into `room` without cutting text off or
+    /// spilling over the tile: the name, `name_width` wide at
+    /// `name_size`, below the icon if there's room for both, else the icon
+    /// alone; `None` if not even that fits.
+    pub fn fit(room: Size<Pixels>, name_width: Pixels, name_size: Pixels) -> Option<Detail> {
+        let fits = |need: Size<Pixels>| room.width >= need.width && room.height >= need.height;
+        let with_name = size(
+            name_width.max(ICON),
+            ICON + ICON_GAP + name_size * LINE_HEIGHT,
+        );
+        if fits(with_name) {
+            Some(Detail::IconAndName)
+        } else if fits(size(ICON, ICON)) {
+            Some(Detail::Icon)
+        } else {
+            None
+        }
+    }
+}
+
+/// [`Detail::Icon`]: the icon in `color`, with `badge` (e.g. a count) at
+/// its upper right.
+pub fn icon_only(icon: Icon, color: u32, badge: Option<SharedString>) -> AnyElement {
     with_badge(icon.render(ICON, color), color, badge).into_any_element()
 }
 
-/// The medium presentation: icon above name, each in its own color. Names
-/// are short enough to fit the room [`CellSize::Medium`] guarantees.
-pub fn medium(
+/// [`Detail::IconAndName`]: icon above name, each in its own color.
+pub fn icon_and_name(
     icon: Icon,
     icon_color: u32,
     name: SharedString,
@@ -139,11 +144,11 @@ pub fn medium(
         .flex()
         .flex_col()
         .items_center()
-        .gap_1()
+        .gap(ICON_GAP)
         .child(with_badge(icon.render(ICON, icon_color), icon_color, badge))
         .child(
             div()
-                .text_sm()
+                .text_size(NAME_SIZE)
                 .whitespace_nowrap()
                 .text_color(rgb(name_color))
                 .child(name),
@@ -213,11 +218,13 @@ mod tests {
     }
 
     #[test]
-    fn shows_less_with_less_room() {
-        assert_eq!(CellSize::fit(room(90., 70.)), Some(CellSize::Medium));
+    fn shows_the_name_only_where_it_fits() {
+        let fit = |w, h, name| Detail::fit(room(w, h), px(name), px(14.));
+        assert_eq!(fit(90., 70., 60.), Some(Detail::IconAndName));
+        // A longer name (or a translation) needs more width.
+        assert_eq!(fit(90., 70., 120.), Some(Detail::Icon));
         // Wide but too low for the name.
-        assert_eq!(CellSize::fit(room(200., 30.)), Some(CellSize::Small));
-        assert_eq!(CellSize::fit(room(50., 40.)), Some(CellSize::Small));
-        assert_eq!(CellSize::fit(room(10., 10.)), None);
+        assert_eq!(fit(200., 30., 60.), Some(Detail::Icon));
+        assert_eq!(fit(10., 10., 60.), None);
     }
 }

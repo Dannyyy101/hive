@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::{
-    module::{self, CellSize, Icon, Module, TileKind},
+    module::{self, Detail, Icon, Module, TileKind},
     theme, ui_text,
 };
 
@@ -80,12 +80,12 @@ impl Module for Placeholder {
         self.kind
     }
 
-    fn summary(&self, size: CellSize, _: &App) -> AnyElement {
-        match (self.kind, size) {
+    fn summary(&self, detail: Detail, _: &App) -> AnyElement {
+        match (self.kind, detail) {
             // "+" says it all.
-            (TileKind::Add, _) => module::small(self.icon, theme::TEXT, None),
-            (_, CellSize::Small) => module::small(self.icon, theme::TEXT_MUTED, None),
-            (_, CellSize::Medium) => module::medium(
+            (TileKind::Add, _) => module::icon_only(self.icon, theme::TEXT, None),
+            (_, Detail::Icon) => module::icon_only(self.icon, theme::TEXT_MUTED, None),
+            (_, Detail::IconAndName) => module::icon_and_name(
                 self.icon,
                 theme::TEXT_MUTED,
                 self.name.clone(),
@@ -95,9 +95,12 @@ impl Module for Placeholder {
         }
     }
 
-    fn open(&self, window: &mut Window, cx: &mut App) -> AnyView {
-        window.focus(&self.page.read(cx).focus_handle);
+    fn view(&self) -> AnyView {
         self.page.clone().into()
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.page.read(cx).focus_handle);
     }
 }
 
