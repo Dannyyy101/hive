@@ -4,7 +4,7 @@
 //! The cells are meant to become navigation targets, so besides drawing there
 //! is [`Layout::hit_test`] to map a mouse position back to a cell.
 
-use gpui::{Bounds, Pixels, Point, point, px};
+use gpui::{Bounds, Pixels, Point, point, px, size};
 
 const SQRT3_2: f32 = 0.866_025_4;
 
@@ -41,6 +41,16 @@ impl Hex {
             .all(|n| (d.0 * n.0 + d.1 * n.1).abs() <= self.apothem())
     }
 
+    /// Centered box for the cell's content, as (half width, half height):
+    /// as tall as the radius and as wide as the hexagon is at that height,
+    /// shrunk by [`CONTENT_INSET`] to keep text off the outline.
+    fn content_half_extent(&self) -> (f32, f32) {
+        let half_height = self.radius / 2.0;
+        // The slanted edges run inwards by 1/√3 of the height gained.
+        let half_width = self.radius - half_height / 3f32.sqrt();
+        (half_width * CONTENT_INSET, half_height * CONTENT_INSET)
+    }
+
     fn corners(&self) -> [(f32, f32); 6] {
         std::array::from_fn(|i| {
             let angle = (i as f32 * 60.0).to_radians();
@@ -51,6 +61,10 @@ impl Hex {
         })
     }
 }
+
+/// Share of a cell's content box (see [`Hex::content_half_extent`]) that
+/// content may use.
+const CONTENT_INSET: f32 = 0.9;
 
 /// Space between the edges of neighbouring cells, in layout units.
 const GAP: f32 = 0.07;
@@ -152,6 +166,19 @@ impl Layout {
         hex.corners().map(|c| self.to_screen(c))
     }
 
+    /// Where `hex`'s content goes, in window coordinates.
+    pub fn content_box(&self, hex: &Hex) -> Bounds<Pixels> {
+        let (half_width, half_height) = hex.content_half_extent();
+        let origin = (hex.center.0 - half_width, hex.center.1 - half_height);
+        Bounds::new(
+            self.to_screen(origin),
+            size(
+                px(2.0 * half_width * self.scale),
+                px(2.0 * half_height * self.scale),
+            ),
+        )
+    }
+
     /// Index into [`CELLS`] of the cell under `position`, if any.
     pub fn hit_test(&self, position: Point<Pixels>) -> Option<usize> {
         let p = self.to_units(position);
@@ -177,6 +204,16 @@ mod tests {
         for (i, a) in CELLS.iter().enumerate() {
             for (j, b) in CELLS.iter().enumerate().skip(i + 1) {
                 assert!(!overlap(a, b), "cells {i} and {j} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn content_stays_inside_its_cell() {
+        for hex in CELLS {
+            let (w, h) = hex.content_half_extent();
+            for (dx, dy) in [(-w, -h), (w, -h), (-w, h), (w, h)] {
+                assert!(hex.contains((hex.center.0 + dx, hex.center.1 + dy)));
             }
         }
     }

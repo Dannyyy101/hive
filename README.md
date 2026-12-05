@@ -42,7 +42,11 @@ incremental.
 | Path            | Contents                                           |
 | --------------- | -------------------------------------------------- |
 | `src/main.rs`   | `Application` setup, opens the window              |
-| `src/app.rs`    | `Hive` root view: the comb and the screens it opens |
+| `src/app.rs`    | `Hive` root view: the comb, the module on screen, palette and quitting |
+| `src/comb.rs`   | Honeycomb screen: cells with module summaries, hover, clicks |
+| `src/module.rs` | `Module` trait: name, icon, summary per cell size, full view |
+| `src/notes.rs`  | Notes module: editor and preview, file operations, changes on disk |
+| `src/placeholder.rs` | Stand-in module for cells whose module is still to come |
 | `src/editor.rs` | Multi-line text editor (wrapping, selection, IME)  |
 | `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
 | `src/search.rs` | Plain and regex search, replacements, match navigation |

@@ -17,9 +17,23 @@ const ALT: &str = if cfg!(target_os = "macos") {
     "Alt+"
 };
 
-// --- Editor screen -------------------------------------------------------------
+// --- Comb and modules ----------------------------------------------------------
 
 pub const BACK_TO_COMB: &str = "← Comb";
+pub const NOTES: &str = "Notes";
+pub const CALENDAR: &str = "Calendar";
+pub const GITHUB: &str = "GitHub";
+pub const SETTINGS: &str = "Settings";
+pub const COMING_SOON: &str = "Coming soon";
+pub const PLACEHOLDER_HINT: &str = "Coming soon – Esc goes back to the comb.";
+
+/// Badge and live view of the notes: files with unsaved changes.
+pub fn unsaved_count(count: usize) -> String {
+    format!("{count} unsaved")
+}
+
+// --- Editor screen -------------------------------------------------------------
+
 pub const UNTITLED: &str = "Untitled";
 
 pub fn unsaved_elsewhere(count: usize) -> String {

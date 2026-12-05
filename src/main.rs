@@ -7,7 +7,10 @@ mod comb;
 mod editor;
 mod find_bar;
 mod honeycomb;
+mod module;
+mod notes;
 mod palette;
+mod placeholder;
 mod project;
 mod search;
 mod text;
@@ -47,6 +50,8 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Below this the comb's cells get too small for their text.
+                window_min_size: Some(size(px(640.), px(440.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Hive".into()),
                     ..Default::default()
