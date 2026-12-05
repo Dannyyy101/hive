@@ -1,5 +1,5 @@
-//! Color palette, as `0xRRGGBB` literals for [`gpui::rgb`] (`SELECTION` is
-//! `0xRRGGBBAA` for [`gpui::rgba`]).
+//! Color palette, as `0xRRGGBB` literals for [`gpui::rgb`] (`SELECTION` and
+//! `MATCH*` are `0xRRGGBBAA` for [`gpui::rgba`]).
 //!
 //! The only place colors are defined: views use these constants, and the
 //! Typst preview gets them through [`preview_colors`].
@@ -20,6 +20,10 @@ pub const ACCENT: u32 = 0xf5b544;
 pub const ERROR: u32 = 0xf2706a;
 /// Highlight behind selected text: the accent, translucent.
 pub const SELECTION: u32 = (ACCENT << 8) | 0x40;
+/// Behind every find match: the secondary text, translucent.
+pub const MATCH: u32 = (TEXT_MUTED << 8) | 0x38;
+/// Behind the find match Enter goes to next, while it isn't selected.
+pub const MATCH_ACTIVE: u32 = (ACCENT << 8) | 0x28;
 
 /// The palette in the shape the Typst preview takes it.
 pub fn preview_colors() -> typst_gpui::Colors {

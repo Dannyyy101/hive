@@ -16,6 +16,7 @@ rust-version = "1.100"
 futures = "0.3.34"
 gpui.workspace = true
 notify = "9.0.0"
+regex = "1"
 thiserror = "2.0.21"
 typst-gpui = { path = "crates/typst-gpui" }
 unicode-segmentation = "1"

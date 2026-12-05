@@ -5,6 +5,18 @@
 
 use std::{fmt::Display, path::Path};
 
+/// How modifier keys are written in hints.
+const PRIMARY: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
+const ALT: &str = if cfg!(target_os = "macos") {
+    "⌥"
+} else {
+    "Alt+"
+};
+
 // --- Editor screen -------------------------------------------------------------
 
 pub const BACK_TO_COMB: &str = "← Comb";
@@ -40,11 +52,37 @@ pub fn confirm_delete(path: &str) -> String {
     format!("Delete “{path}” for good? Enter deletes, Esc cancels.")
 }
 
+// --- Find and replace --------------------------------------------------------------
+
+pub const FIND: &str = "Find";
+pub const REPLACE_WITH: &str = "Replace with";
+pub const REPLACE: &str = "Replace";
+pub const REPLACE_ALL: &str = "Replace all";
+pub const NO_RESULTS: &str = "No results";
+pub const INVALID_REGEX: &str = "Invalid regex";
+pub const MATCH_CASE: &str = "Match case";
+pub const USE_REGEX: &str = "Regular expression";
+pub const PREVIOUS_MATCH: &str = "Previous match (Shift+Enter)";
+pub const NEXT_MATCH: &str = "Next match (Enter)";
+pub const CLOSE_FIND: &str = "Close (Esc)";
+
+/// "3 / 12" for the match at index 2 of 12.
+pub fn match_position(index: usize, count: usize) -> String {
+    format!("{} / {count}", index + 1)
+}
+
+pub fn toggle_replace() -> String {
+    format!("Toggle replace ({PRIMARY}H)")
+}
+
+pub fn replace_all_hint() -> String {
+    format!("Replace all matches ({PRIMARY}{ALT}Enter)")
+}
+
 // --- File operations -------------------------------------------------------------
 
 pub const NO_PATH: &str = "No path given";
-pub const UNTITLED_BLOCKS_SWITCH: &str =
-    "The untitled text is not saved – save it first (Ctrl+S).";
+pub const UNTITLED_BLOCKS_SWITCH: &str = "The untitled text is not saved – save it first (Ctrl+S).";
 
 pub fn outside_root(path: &str) -> String {
     format!("“{path}” is outside the workspace folder")

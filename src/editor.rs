@@ -1,6 +1,6 @@
 //! A plain multi-line text editor built directly on GPUI's text system:
 //! soft wrapping, cursor and selection (keyboard and mouse), clipboard,
-//! IME composition and vertical scrolling.
+//! IME composition, vertical scrolling and find and replace.
 //!
 //! Starting point was GPUI's single-line `examples/input.rs`; the layout part
 //! ([`TextLayout`]) is what makes it multi-line.
@@ -11,14 +11,16 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent, SharedString, Style,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollWheelEvent, SharedString,
+    Style, Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use crate::{
     buffer::{Buffer, Motion},
+    find_bar::{FindBar, FindBarEvent, Status},
     project::{Document, RelPath},
+    search::{self, Matcher},
     text, theme,
 };
 
@@ -53,6 +55,8 @@ actions!(
         Paste,
         Undo,
         Redo,
+        Find,
+        FindAndReplace,
         Close,
     ]
 );
@@ -102,6 +106,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-z", Undo, ctx),
         KeyBinding::new("secondary-y", Redo, ctx),
         KeyBinding::new("secondary-shift-z", Redo, ctx),
+        KeyBinding::new("secondary-f", Find, ctx),
+        KeyBinding::new("secondary-h", FindAndReplace, ctx),
         KeyBinding::new("escape", Close, ctx),
     ]);
 }
@@ -128,6 +134,26 @@ pub struct Editor {
     shape_cache: ShapeCache,
     /// Bumped whenever another document is shown.
     document_generation: u64,
+    find_bar: Entity<FindBar>,
+    find: FindState,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// The editor's side of find and replace: where the find bar's query
+/// matches in the text.
+#[derive(Default)]
+struct FindState {
+    open: bool,
+    /// The compiled query; `None` if it is empty or invalid.
+    matcher: Option<Matcher>,
+    /// Sorted, non-overlapping byte ranges.
+    matches: Vec<Range<usize>>,
+    /// The selected match, or else the one Enter goes to next; follows
+    /// the cursor.
+    active: Option<usize>,
+    invalid: bool,
+    /// Document generation and revision `matches` belong to.
+    searched: Option<(u64, u64)>,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -139,7 +165,9 @@ impl Focusable for Editor {
 }
 
 impl Editor {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let find_bar = cx.new(FindBar::new);
+        let subscription = cx.subscribe_in(&find_bar, window, Self::on_find_event);
         Self {
             focus_handle: cx.focus_handle(),
             document: Document::default(),
@@ -150,6 +178,9 @@ impl Editor {
             layout: None,
             shape_cache: ShapeCache::default(),
             document_generation: 0,
+            find_bar,
+            find: FindState::default(),
+            _subscriptions: vec![subscription],
         }
     }
 
@@ -165,7 +196,9 @@ impl Editor {
         self.layout = None;
         self.document_generation += 1;
         self.reveal_cursor(cx);
-        std::mem::replace(&mut self.document, document)
+        let previous = std::mem::replace(&mut self.document, document);
+        self.refresh_matches(cx);
+        previous
     }
 
     /// Swaps in a fresh copy of the same file (changed on disk), keeping
@@ -176,6 +209,7 @@ impl Editor {
         self.document_generation += 1;
         self.goal_x = None;
         self.reveal_cursor(cx);
+        self.refresh_matches(cx);
     }
 
     /// Records that the buffer was written to `path`, which now has
@@ -206,6 +240,7 @@ impl Editor {
         f(&mut self.document.buffer);
         self.goal_x = None;
         self.reveal_cursor(cx);
+        self.refresh_matches(cx);
     }
 
     fn reveal_cursor(&mut self, cx: &mut Context<Self>) {
@@ -260,8 +295,159 @@ impl Editor {
         }
     }
 
-    fn close(&mut self, _: &Close, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(EditorEvent::Close);
+    /// Escape closes the find bar first, then the editor.
+    fn close(&mut self, _: &Close, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.open {
+            self.close_find(window, cx);
+        } else {
+            cx.emit(EditorEvent::Close);
+        }
+    }
+
+    // --- Find and replace ------------------------------------------------------
+
+    /// Shows the find bar and focuses its search field. A selection on a
+    /// single line becomes the query.
+    fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.buffer().selected_text();
+        let query =
+            (!selected.is_empty() && !selected.contains('\n')).then(|| selected.to_string());
+        self.find_bar.update(cx, |bar, cx| {
+            if let Some(query) = &query {
+                bar.search_for(query, cx);
+            }
+            if replace {
+                bar.show_replace(cx);
+            }
+            bar.focus(window);
+        });
+        self.find.open = true;
+        self.search(cx);
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = FindState::default();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_find_event(
+        &mut self,
+        _: &Entity<FindBar>,
+        event: &FindBarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            FindBarEvent::QueryChanged => self.search(cx),
+            FindBarEvent::Next => self.find_next(cx),
+            FindBarEvent::Previous => self.find_previous(cx),
+            FindBarEvent::Replace => self.replace_match(cx),
+            FindBarEvent::ReplaceAll => self.replace_all(cx),
+            FindBarEvent::Dismiss => self.close_find(window, cx),
+        }
+    }
+
+    /// Runs the bar's (changed) query and selects the first match from the
+    /// cursor on, so typing a longer query stays on the same match.
+    fn search(&mut self, cx: &mut Context<Self>) {
+        (self.find.matcher, self.find.invalid) = match self.find_bar.read(cx).query().compile() {
+            Ok(matcher) => (matcher, false),
+            Err(_) => (None, true),
+        };
+        self.find.searched = None;
+        self.refresh_matches(cx);
+        let start = self.buffer().selection().start;
+        match search::nearest(&self.find.matches, start) {
+            Some(ix) => self.select_match(ix, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Finds the matches again if the text changed since the last search,
+    /// and follows the cursor with the active match.
+    fn refresh_matches(&mut self, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        let key = (self.document_generation, self.buffer().revision());
+        if self.find.searched != Some(key) {
+            let text = self.document.buffer.text();
+            self.find.matches = self
+                .find
+                .matcher
+                .as_ref()
+                .map(|matcher| matcher.find_all(text))
+                .unwrap_or_default();
+            self.find.searched = Some(key);
+        }
+        let selection = self.buffer().selection();
+        self.find.active = search::position(&self.find.matches, &selection)
+            .or_else(|| search::nearest(&self.find.matches, selection.start));
+        let status = Status {
+            count: self.find.matches.len(),
+            active: self.find.active,
+            invalid: self.find.invalid,
+        };
+        self.find_bar
+            .update(cx, |bar, cx| bar.set_status(status, cx));
+    }
+
+    /// Selects match `ix` (which makes it the active one) and scrolls it
+    /// into view.
+    fn select_match(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(range) = self.find.matches.get(ix).cloned() {
+            self.change(cx, |buffer| buffer.select(range));
+        }
+    }
+
+    fn find_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = search::next(&self.find.matches, &self.buffer().selection()) {
+            self.select_match(ix, cx);
+        }
+    }
+
+    fn find_previous(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = search::previous(&self.find.matches, &self.buffer().selection()) {
+            self.select_match(ix, cx);
+        }
+    }
+
+    /// Replaces the selected match and selects the next one. If the
+    /// selection is no match (e.g. after the cursor moved), it only goes
+    /// to the next match, so nothing is replaced unseen.
+    fn replace_match(&mut self, cx: &mut Context<Self>) {
+        let selection = self.buffer().selection();
+        let replacement = self.find_bar.read(cx).replacement().to_string();
+        let new_text = self
+            .find
+            .matcher
+            .as_ref()
+            .filter(|_| search::position(&self.find.matches, &selection).is_some())
+            .and_then(|matcher| {
+                matcher.replacement_for(self.buffer().text(), &selection, &replacement)
+            });
+        let Some(new_text) = new_text else {
+            return self.find_next(cx);
+        };
+        self.change(cx, |buffer| {
+            buffer.replace_ranges(vec![(selection, new_text)]);
+        });
+        if let Some(ix) = search::nearest(&self.find.matches, self.buffer().cursor()) {
+            self.select_match(ix, cx);
+        }
+    }
+
+    /// Replaces every match, as one undo step.
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        let Some(matcher) = &self.find.matcher else {
+            return;
+        };
+        let replacement = self.find_bar.read(cx).replacement();
+        let edits = matcher.replace_all(self.buffer().text(), replacement);
+        if !edits.is_empty() {
+            self.change(cx, |buffer| buffer.replace_ranges(edits));
+        }
     }
 
     // --- Mouse -------------------------------------------------------------
@@ -417,11 +603,14 @@ macro_rules! on_actions {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The text area; the find bar sits above it, outside its key
+        // context, so typing in the bar doesn't trigger editor bindings.
         let root = div()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
-            .size_full()
             .flex()
+            .flex_1()
+            .min_h_0()
             .justify_center()
             .cursor(CursorStyle::IBeam)
             .text_color(rgb(theme::TEXT))
@@ -458,7 +647,14 @@ impl Render for Editor {
                 buffer.redo();
             }),
         });
-        root.on_action(cx.listener(Self::copy))
+        let text_area = root
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(false, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FindAndReplace, window, cx| {
+                    this.open_find(true, window, cx)
+                }),
+            )
+            .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::close))
@@ -477,7 +673,14 @@ impl Render for Editor {
                     .child(EditorElement {
                         editor: cx.entity(),
                     }),
-            )
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(self.find.open, |editor| editor.child(self.find_bar.clone()))
+            .child(text_area)
     }
 }
 
@@ -700,6 +903,30 @@ fn shape(
         .unwrap_or_default()
 }
 
+/// Rectangles covering `range`: the first row from its start to the right
+/// edge, full rows in between, the last row from the left edge to its end.
+fn range_quads(layout: &TextLayout, range: &Range<usize>, color: Rgba, quads: &mut Vec<PaintQuad>) {
+    let start = layout.position_for_offset(range.start);
+    let end = layout.position_for_offset(range.end);
+    let width = layout.bounds.size.width;
+    let line_height = layout.line_height;
+    let mut rect = |from: Point<Pixels>, to: Point<Pixels>| {
+        quads.push(fill(
+            Bounds::from_corners(layout.content_to_window(from), layout.content_to_window(to)),
+            color,
+        ));
+    };
+    if start.y == end.y {
+        rect(start, point(end.x, end.y + line_height));
+    } else {
+        rect(start, point(width, start.y + line_height));
+        if end.y > start.y + line_height {
+            rect(point(px(0.), start.y + line_height), point(width, end.y));
+        }
+        rect(point(px(0.), end.y), point(end.x, end.y + line_height));
+    }
+}
+
 // --- Element --------------------------------------------------------------------
 
 struct EditorElement {
@@ -708,6 +935,8 @@ struct EditorElement {
 
 struct EditorPrepaint {
     layout: Rc<TextLayout>,
+    /// Find matches, drawn under the selection.
+    matches: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
 }
@@ -760,6 +989,7 @@ impl Element for EditorElement {
         let cursor = buffer.cursor();
         let autoscroll = editor.autoscroll;
         let mut scroll_y = editor.scroll_y;
+        let searched = (editor.document_generation, buffer.revision());
 
         let style = window.text_style();
         let line_height = window.line_height();
@@ -806,7 +1036,28 @@ impl Element for EditorElement {
         scroll_y = scroll_y.max(px(0.)).min(max_scroll);
         layout.scroll_y = scroll_y;
 
-        let selection_color = rgba(theme::SELECTION);
+        // Only the matches on screen; stale ones (text changed without a
+        // new search) are not drawn at all.
+        let mut matches = Vec::new();
+        let find = &self.editor.read(cx).find;
+        if find.open && find.searched == Some(searched) {
+            let visible_start = layout.offset_for_position(point(px(0.), scroll_y));
+            let visible_end =
+                layout.offset_for_position(point(bounds.size.width, scroll_y + bounds.size.height));
+            let first = find.matches.partition_point(|m| m.end <= visible_start);
+            for (ix, range) in find.matches.iter().enumerate().skip(first) {
+                if range.start > visible_end {
+                    break;
+                }
+                let color = if find.active == Some(ix) && *range != selected_range {
+                    theme::MATCH_ACTIVE
+                } else {
+                    theme::MATCH
+                };
+                range_quads(&layout, range, rgba(color), &mut matches);
+            }
+        }
+
         let mut selection = Vec::new();
         let mut cursor_quad = None;
         if selected_range.is_empty() {
@@ -818,29 +1069,12 @@ impl Element for EditorElement {
                 rgb(theme::ACCENT),
             ));
         } else {
-            // First row from the start to the right edge, full rows in
-            // between, last row from the left edge to the end.
-            let start = layout.position_for_offset(selected_range.start);
-            let end = layout.position_for_offset(selected_range.end);
-            let width = bounds.size.width;
-            let mut rect = |from: Point<Pixels>, to: Point<Pixels>| {
-                selection.push(fill(
-                    Bounds::from_corners(
-                        layout.content_to_window(from),
-                        layout.content_to_window(to),
-                    ),
-                    selection_color,
-                ));
-            };
-            if start.y == end.y {
-                rect(start, point(end.x, end.y + line_height));
-            } else {
-                rect(start, point(width, start.y + line_height));
-                if end.y > start.y + line_height {
-                    rect(point(px(0.), start.y + line_height), point(width, end.y));
-                }
-                rect(point(px(0.), end.y), point(end.x, end.y + line_height));
-            }
+            range_quads(
+                &layout,
+                &selected_range,
+                rgba(theme::SELECTION),
+                &mut selection,
+            );
         }
 
         let layout = Rc::new(layout);
@@ -853,6 +1087,7 @@ impl Element for EditorElement {
 
         EditorPrepaint {
             layout,
+            matches,
             selection,
             cursor: cursor_quad,
         }
@@ -877,7 +1112,11 @@ impl Element for EditorElement {
 
         let layout = prepaint.layout.clone();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for quad in prepaint.selection.drain(..) {
+            for quad in prepaint
+                .matches
+                .drain(..)
+                .chain(prepaint.selection.drain(..))
+            {
                 window.paint_quad(quad);
             }
 
