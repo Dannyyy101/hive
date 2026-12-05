@@ -2,7 +2,9 @@
 members = ["crates/typst-gpui"]
 
 [workspace.dependencies]
-gpui = "0.2.2"
+# Exact pin: render/text.rs transmutes into a private GPUI type (GlyphId),
+# so every GPUI update must be checked by hand before bumping this.
+gpui = "=0.2.2"
 
 [package]
 name = "hive"
@@ -11,7 +13,10 @@ edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
+futures = "0.3.34"
 gpui.workspace = true
+notify = "9.0.0"
+thiserror = "2.0.21"
 typst-gpui = { path = "crates/typst-gpui" }
 unicode-segmentation = "1"
 

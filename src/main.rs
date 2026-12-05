@@ -2,11 +2,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod buffer;
+mod comb;
 mod editor;
 mod honeycomb;
 mod palette;
+mod project;
 mod text;
 mod theme;
+mod ui_text;
+mod watcher;
 mod workspace;
 
 use gpui::{
@@ -22,6 +27,15 @@ fn main() {
         palette::bind_keys(cx);
         app::bind_keys(cx);
         typst_gpui::bind_keys(cx);
+
+        // One window is the whole app: closing it (after Hive's own
+        // unsaved-changes check) quits, on macOS too.
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
         let root = workspace::root_from_args();
 

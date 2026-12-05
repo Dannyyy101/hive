@@ -2,7 +2,7 @@
 //! the document (and any errors) that comes back. Pages are painted natively
 //! by [`DocumentElement`] via [`render::paint_frame`].
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
 use gpui::{
@@ -31,9 +31,6 @@ actions!(typst_preview, [Copy, SelectAll]);
 
 const KEY_CONTEXT: &str = "TypstPreview";
 
-/// Highlight behind selected text.
-const SELECTION_COLOR: u32 = 0x3b82f655;
-
 /// Registers the preview's key bindings (copy, select all); call once at
 /// startup.
 pub fn bind_keys(cx: &mut App) {
@@ -51,8 +48,9 @@ const MAX_DIAGNOSTICS: usize = 5;
 const PADDING: Pixels = px(16.);
 const PAGE_GAP: Pixels = px(16.);
 
-/// Colors of the preview chrome, as `0xRRGGBB`. Pages themselves are drawn
-/// as Typst renders them.
+/// Colors of the preview chrome, as `0xRRGGBB` (`selection` as
+/// `0xRRGGBBAA`). Pages themselves are drawn as Typst renders them. There
+/// are deliberately no defaults: the app passes its theme.
 #[derive(Clone, Copy, Debug)]
 pub struct Colors {
     pub background: u32,
@@ -62,20 +60,8 @@ pub struct Colors {
     pub muted: u32,
     pub error: u32,
     pub warning: u32,
-}
-
-impl Default for Colors {
-    fn default() -> Self {
-        Self {
-            background: 0x0e0f14,
-            surface: 0x191b24,
-            border: 0x282b38,
-            text: 0xe6e8f0,
-            muted: 0x8b90a3,
-            error: 0xf2706a,
-            warning: 0xf5b544,
-        }
-    }
+    /// Highlight behind selected text, translucent.
+    pub selection: u32,
 }
 
 enum Status {
@@ -86,11 +72,13 @@ enum Status {
     Failed,
 }
 
-/// Live preview of one Typst document.
+/// Live preview of a Typst document.
 ///
 /// Feed it the document with [`Preview::set_source`] whenever the text
 /// changes; compiling happens on a background thread, and the newest result
 /// replaces the old one. On errors, the last good document stays visible.
+/// Switching to another file clears the view (nothing of the old document
+/// lingers) and restores that file's last scroll position.
 pub struct Preview {
     service: CompileService,
     colors: Colors,
@@ -113,6 +101,13 @@ pub struct Preview {
     jump_to: Option<(usize, f32)>,
     diagnostics: Vec<Diagnostic>,
     status: Status,
+    /// Last path and text sent, for recompiling when files on disk change.
+    source: Option<(String, String)>,
+    /// Where each previously shown file was scrolled to.
+    scroll_positions: HashMap<String, Pixels>,
+    /// First generation sent for the current file; older results belong to
+    /// another document and are dropped.
+    current_from: u64,
     /// Generation of the last update sent / the last result received.
     sent: u64,
     received: u64,
@@ -148,6 +143,9 @@ impl Preview {
             jump_to: None,
             diagnostics: Vec::new(),
             status: Status::Idle,
+            source: None,
+            scroll_positions: HashMap::new(),
+            current_from: 0,
             sent: 0,
             received: 0,
             _events: task,
@@ -157,34 +155,69 @@ impl Preview {
     /// Compiles `text` as the file `path` (relative to the root,
     /// `/`-separated).
     pub fn set_source(&mut self, path: &str, text: &str, cx: &mut Context<Self>) {
+        let previous = self.source.as_ref().map(|(path, _)| path.as_str());
+        if previous != Some(path) {
+            if let Some(previous) = previous {
+                self.scroll_positions
+                    .insert(previous.to_string(), self.scroll_y);
+            }
+            self.scroll_y = self.scroll_positions.get(path).copied().unwrap_or_default();
+            self.document = None;
+            self.text = Rc::default();
+            self.selection = None;
+            self.selecting = false;
+            self.pressed_link = None;
+            self.jump_to = None;
+            self.diagnostics.clear();
+            self.current_from = self.sent + 1;
+        }
+        self.source = Some((path.to_string(), text.to_string()));
+        self.send(cx);
+    }
+
+    /// Compiles the current source again, e.g. because an imported file or
+    /// an image changed on disk. The world re-reads everything but the main
+    /// file's text.
+    pub fn recompile(&mut self, cx: &mut Context<Self>) {
+        if self.source.is_some() {
+            self.send(cx);
+        }
+    }
+
+    fn send(&mut self, cx: &mut Context<Self>) {
+        let Some((path, text)) = &self.source else {
+            return;
+        };
         self.sent += 1;
         self.service.update(Update {
             generation: self.sent,
-            path: path.to_string(),
-            text: text.to_string(),
+            path: path.clone(),
+            text: text.clone(),
         });
         self.status = Status::Compiling;
         cx.notify();
     }
 
     fn apply(&mut self, event: Event, cx: &mut Context<Self>) {
+        let generation = match &event {
+            Event::Compiled { generation, .. } | Event::Rejected { generation, .. } => *generation,
+        };
+        if generation < self.current_from {
+            return;
+        }
         match event {
             Event::Compiled {
                 generation,
                 outcome,
             } => {
                 self.received = generation;
-                if let Some(document) = outcome.document {
-                    // Keep the position while typing; only the first
-                    // document starts at the top.
-                    if self.document.is_none() {
-                        self.scroll_y = px(0.);
-                    }
-                    // Carets refer to the old glyphs; start over.
-                    self.text = Rc::new(TextIndex::new(&document));
+                if let Some(compiled) = outcome.compiled {
+                    // Carets refer to the old glyphs; start over. The
+                    // scroll position stays while typing.
+                    self.text = Rc::new(compiled.text);
                     self.selection = None;
                     self.selecting = false;
-                    self.document = Some(document);
+                    self.document = Some(compiled.document);
                 }
                 let failed = outcome
                     .diagnostics
@@ -367,6 +400,7 @@ impl Render for Preview {
                 document: document.clone(),
                 caches: self.caches.clone(),
                 text: self.text.clone(),
+                selection_color: colors.selection,
                 selection: self.selected_carets(),
             }
             .into_any_element(),
@@ -408,6 +442,7 @@ struct DocumentElement {
     document: Arc<PagedDocument>,
     caches: Rc<RefCell<RenderCaches>>,
     text: Rc<TextIndex>,
+    selection_color: u32,
     /// Selected carets, highlighted on top of the pages.
     selection: Option<std::ops::Range<usize>>,
 }
@@ -675,7 +710,7 @@ impl Element for DocumentElement {
                         rect.origin + point(px(r.x0 * scale), px(r.y0 * scale)),
                         rect.origin + point(px(r.x1 * scale), px(r.y1 * scale)),
                     );
-                    window.paint_quad(fill(highlight, rgba(SELECTION_COLOR)));
+                    window.paint_quad(fill(highlight, rgba(self.selection_color)));
                 }
             }
         });

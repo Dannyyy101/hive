@@ -332,7 +332,7 @@ fn uses_foreground(colr: &ttf_parser::colr::Table, glyph: ttf_parser::GlyphId) -
 /// GPUI's id for glyph `id`.
 fn gpui_glyph_id(id: u16) -> GlyphId {
     // SAFETY: `GlyphId` is `#[repr(C)] pub struct GlyphId(pub(crate) u32)`
-    // in gpui 0.2.x (pinned), so it has exactly the layout of a `u32` (also
+    // in gpui 0.2.2 (pinned with `=` in the workspace Cargo.toml), so it has exactly the layout of a `u32` (also
     // asserted at compile time above) and every `u32` is a valid value. The
     // field is just not public; GPUI's own glyph ids are the font's glyph
     // indices widened to `u32`, which is what we produce.

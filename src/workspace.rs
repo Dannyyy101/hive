@@ -1,9 +1,9 @@
-//! The folder Hive works in: listing its files, fuzzy matching against them,
-//! and turning user-typed relative paths into safe absolute ones.
+//! The folder Hive works in: finding it, listing its files and fuzzy
+//! matching against them.
 
 use std::{
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 /// Directories never listed: version control, build output, dependencies.
@@ -12,6 +12,12 @@ const SKIPPED_DIRS: &[&str] = &["target", "node_modules"];
 /// Upper bound on listed files, so opening the finder in a huge tree stays
 /// responsive.
 const MAX_FILES: usize = 50_000;
+
+/// Whether a file or folder called `name` is left out of change
+/// notifications: hidden entries and [`SKIPPED_DIRS`].
+pub fn is_ignored(name: &str) -> bool {
+    name.starts_with('.') || SKIPPED_DIRS.contains(&name)
+}
 
 /// The workspace root: the first command line argument, otherwise the
 /// directory Hive was started from.
@@ -73,83 +79,78 @@ fn to_slash_path(path: &Path) -> String {
         .join("/")
 }
 
-/// Joins a user-typed relative path onto `root`, refusing anything that
-/// would point outside of it (absolute paths, `..`).
-pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    let relative = relative.trim();
-    let path = Path::new(relative);
-    if relative.is_empty() {
-        return Err("Kein Pfad angegeben".into());
-    }
-    let mut resolved = root.to_path_buf();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => resolved.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("„{relative}“ liegt nicht im Arbeitsordner"));
-            }
-        }
-    }
-    if resolved == root {
-        return Err("Kein Dateiname angegeben".into());
-    }
-    Ok(resolved)
-}
-
-/// How well `candidate` matches `query`, or `None` if it doesn't.
+/// A search query prepared once for scoring many candidates.
 ///
 /// The query's characters (whitespace ignored, case-insensitive) must appear
-/// in order. Matches at the start of a word or path segment and runs of
-/// consecutive characters score higher; a hit in the file name beats one in
-/// the directory; shorter candidates win ties.
-pub fn fuzzy_score(candidate: &str, query: &str) -> Option<i64> {
-    let query: Vec<char> = query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect();
-    if query.is_empty() {
-        return Some(0);
-    }
-
-    let chars: Vec<char> = candidate.chars().collect();
-    let lower: Vec<char> = chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-    let name_start = chars.iter().rposition(|&c| c == '/').map_or(0, |i| i + 1);
-
-    let mut score = 0;
-    let mut next = 0;
-    let mut previous: Option<usize> = None;
-    for q in query {
-        let found = (next..lower.len()).find(|&i| lower[i] == q)?;
-        score += 1;
-        if found == 0 || matches!(chars[found - 1], '/' | '\\' | '_' | '-' | '.' | ' ') {
-            score += 8;
-        }
-        if previous.is_some_and(|p| p + 1 == found) {
-            score += 5;
-        }
-        if found >= name_start {
-            score += 2;
-        }
-        previous = Some(found);
-        next = found + 1;
-    }
-
-    Some(score * 16 - chars.len() as i64)
+/// in the candidate in order. Matches at the start of a word or path segment
+/// and runs of consecutive characters score higher; a hit in the file name
+/// beats one in the directory; shorter candidates win ties.
+pub struct FuzzyQuery {
+    chars: Vec<char>,
 }
 
-/// `candidates` that match `query`, best first.
-pub fn fuzzy_filter<'a>(candidates: &'a [String], query: &str) -> Vec<&'a str> {
-    let mut scored: Vec<(i64, &str)> = candidates
+impl FuzzyQuery {
+    pub fn new(query: &str) -> Self {
+        Self {
+            chars: query
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect(),
+        }
+    }
+
+    /// How well `candidate` matches, or `None` if it doesn't. One pass,
+    /// no allocation.
+    pub fn score(&self, candidate: &str) -> Option<i64> {
+        if self.chars.is_empty() {
+            return Some(0);
+        }
+        let name_start = candidate.rfind('/').map_or(0, |i| i + 1);
+
+        let mut score = 0;
+        let mut matched = 0;
+        let mut previous_char = None;
+        let mut previous_match = None;
+        let mut length = 0;
+        for (index, (byte, c)) in candidate.char_indices().enumerate() {
+            length = index + 1;
+            if let Some(&wanted) = self.chars.get(matched)
+                && c.to_lowercase().next() == Some(wanted)
+            {
+                score += 1;
+                if previous_char.is_none_or(|p| matches!(p, '/' | '\\' | '_' | '-' | '.' | ' ')) {
+                    score += 8;
+                }
+                if previous_match.is_some_and(|p| p + 1 == index) {
+                    score += 5;
+                }
+                if byte >= name_start {
+                    score += 2;
+                }
+                previous_match = Some(index);
+                matched += 1;
+            }
+            previous_char = Some(c);
+        }
+
+        (matched == self.chars.len()).then(|| score * 16 - length as i64)
+    }
+}
+
+/// Indices of the `candidates` that match `query`, best first.
+pub fn fuzzy_filter(candidates: &[String], query: &str) -> Vec<usize> {
+    let query = FuzzyQuery::new(query);
+    let mut scored: Vec<(i64, usize)> = candidates
         .iter()
-        .filter_map(|c| fuzzy_score(c, query).map(|score| (score, c.as_str())))
+        .enumerate()
+        .filter_map(|(i, c)| query.score(c).map(|score| (score, i)))
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    scored.into_iter().map(|(_, c)| c).collect()
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| candidates[a.1].cmp(&candidates[b.1]))
+    });
+    scored.into_iter().map(|(_, i)| i).collect()
 }
 
 #[cfg(test)]
@@ -158,10 +159,20 @@ mod tests {
 
     #[test]
     fn fuzzy_requires_order() {
-        assert!(fuzzy_score("src/main.rs", "mrs").is_some());
-        assert!(fuzzy_score("src/main.rs", "nim").is_none());
-        assert!(fuzzy_score("src/main.rs", "MAIN").is_some());
-        assert!(fuzzy_score("src/main.rs", "ma in").is_some());
+        let score = |candidate, query| FuzzyQuery::new(query).score(candidate);
+        assert!(score("src/main.rs", "mrs").is_some());
+        assert!(score("src/main.rs", "nim").is_none());
+        assert!(score("src/main.rs", "MAIN").is_some());
+        assert!(score("src/main.rs", "ma in").is_some());
+    }
+
+    #[test]
+    fn fuzzy_scores_word_starts_runs_and_file_names() {
+        let score = |candidate, query| FuzzyQuery::new(query).score(candidate).unwrap();
+        // m: 1 + 8 (start) + 2 (name), a/i/n: 1 + 5 (run) + 2 each; 11 chars.
+        assert_eq!(score("src/main.rs", "main"), (11 + 3 * 8) * 16 - 11);
+        assert!(score("a/main", "main") > score("main/a", "main"));
+        assert!(score("main.rs", "main") > score("domain.rs", "main"));
     }
 
     #[test]
@@ -171,24 +182,9 @@ mod tests {
             "src/editor.rs".to_string(),
             "src/app.rs".to_string(),
         ];
-        assert_eq!(fuzzy_filter(&files, "editor")[0], "src/editor.rs");
-        assert_eq!(fuzzy_filter(&files, "app"), vec!["src/app.rs"]);
+        assert_eq!(files[fuzzy_filter(&files, "editor")[0]], "src/editor.rs");
+        assert_eq!(fuzzy_filter(&files, "app"), vec![2]);
         assert_eq!(fuzzy_filter(&files, "").len(), 3);
-    }
-
-    #[test]
-    fn resolve_stays_inside_root() {
-        let root = Path::new("/work");
-        assert_eq!(
-            resolve(root, "a/b.typ").unwrap(),
-            root.join("a").join("b.typ")
-        );
-        assert_eq!(resolve(root, "./a.typ").unwrap(), root.join("a.typ"));
-        assert!(resolve(root, "../a.typ").is_err());
-        assert!(resolve(root, "a/../../b").is_err());
-        assert!(resolve(root, "/etc/passwd").is_err());
-        assert!(resolve(root, "  ").is_err());
-        assert!(resolve(root, ".").is_err());
     }
 
     #[test]

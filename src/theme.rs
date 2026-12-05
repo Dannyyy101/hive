@@ -1,7 +1,8 @@
-//! Color palette, as `0xRRGGBB` literals for [`gpui::rgb`].
+//! Color palette, as `0xRRGGBB` literals for [`gpui::rgb`] (`SELECTION` is
+//! `0xRRGGBBAA` for [`gpui::rgba`]).
 //!
-//! Keeping these in one place means a second (light) palette later is a matter
-//! of swapping the struct this module hands out, not touching every view.
+//! The only place colors are defined: views use these constants, and the
+//! Typst preview gets them through [`preview_colors`].
 
 /// Window background.
 pub const BG: u32 = 0x12131a;
@@ -17,3 +18,19 @@ pub const TEXT_MUTED: u32 = 0x8b90a3;
 pub const ACCENT: u32 = 0xf5b544;
 /// Errors.
 pub const ERROR: u32 = 0xf2706a;
+/// Highlight behind selected text: the accent, translucent.
+pub const SELECTION: u32 = (ACCENT << 8) | 0x40;
+
+/// The palette in the shape the Typst preview takes it.
+pub fn preview_colors() -> typst_gpui::Colors {
+    typst_gpui::Colors {
+        background: BG,
+        surface: SURFACE,
+        border: BORDER,
+        text: TEXT,
+        muted: TEXT_MUTED,
+        error: ERROR,
+        warning: ACCENT,
+        selection: SELECTION,
+    }
+}

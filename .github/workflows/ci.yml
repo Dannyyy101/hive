@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    # Windows needs no extra system packages for GPUI (Linux would need
+    # Wayland/X11, xkbcommon, Vulkan and fontconfig headers).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The toolchain (stable + rustfmt + clippy) comes from
+      # rust-toolchain.toml; rustup installs it on first use.
+      - name: Show toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked

@@ -339,8 +339,7 @@ mod tests {
         store.extend(fonts::embedded());
         let mut world = PreviewWorld::new(PathBuf::from("."), Arc::new(store));
         world.set_main("main.typ", source.into()).unwrap();
-        let document = compile::compile(&world).document.expect("compiles");
-        TextIndex::new(&document)
+        compile::compile(&world).compiled.expect("compiles").text
     }
 
     #[test]

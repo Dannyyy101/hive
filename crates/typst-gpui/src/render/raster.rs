@@ -1,7 +1,5 @@
 //! Images and the raster fallback.
 //!
-//! Owned by the raster agent. See the module contract in `render/mod.rs`.
-//!
 //! Two kinds of bitmaps are painted here, both cached in [`RasterCache`]:
 //!
 //! - **Raster images** (`ImageKind::Raster`) under an axis-aligned transform

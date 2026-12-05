@@ -12,7 +12,7 @@ use typst::{
 };
 use typst_layout::PagedDocument;
 
-use crate::world::PreviewWorld;
+use crate::{selection::TextIndex, world::PreviewWorld};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -29,10 +29,17 @@ pub struct Diagnostic {
     pub location: Option<String>,
 }
 
+/// A laid out document and its text index, both built on the compile
+/// thread so the UI only has to swap them in.
+pub struct Compiled {
+    pub document: Arc<PagedDocument>,
+    pub text: TextIndex,
+}
+
 pub struct Outcome {
     /// `None` if compilation failed; the previous document should stay
     /// visible.
-    pub document: Option<Arc<PagedDocument>>,
+    pub compiled: Option<Compiled>,
     pub diagnostics: Vec<Diagnostic>,
     pub duration: Duration,
 }
@@ -42,8 +49,11 @@ pub fn compile(world: &PreviewWorld) -> Outcome {
     let Warned { output, warnings } = typst::compile::<PagedDocument>(world);
 
     let mut diagnostics = Vec::new();
-    let document = match output {
-        Ok(document) => Some(Arc::new(document)),
+    let compiled = match output {
+        Ok(document) => Some(Compiled {
+            text: TextIndex::new(&document),
+            document: Arc::new(document),
+        }),
         Err(errors) => {
             diagnostics.extend(errors.iter().map(|d| convert(world, d)));
             None
@@ -52,7 +62,7 @@ pub fn compile(world: &PreviewWorld) -> Outcome {
     diagnostics.extend(warnings.iter().map(|d| convert(world, d)));
 
     Outcome {
-        document,
+        compiled,
         diagnostics,
         duration: start.elapsed(),
     }
@@ -107,7 +117,7 @@ mod tests {
         let outcome = compile(&world);
 
         assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
-        let document = outcome.document.expect("document");
+        let document = outcome.compiled.expect("document").document;
         let pages = document.pages();
         assert_eq!(pages.len(), 2);
         // A4 portrait by default.
@@ -121,7 +131,7 @@ mod tests {
         world.set_main("doc.typ", "Text\n#nope(1)".into()).unwrap();
         let outcome = compile(&world);
 
-        assert!(outcome.document.is_none());
+        assert!(outcome.compiled.is_none());
         let error = &outcome.diagnostics[0];
         assert_eq!(error.severity, Severity::Error);
         assert_eq!(error.location.as_deref(), Some("doc.typ:2:2"));

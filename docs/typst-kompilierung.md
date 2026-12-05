@@ -5,6 +5,17 @@ Dieses Dokument beschreibt, wie Hive Text nach Typst kompilieren kann – einmal
 ist der Quellcode der Typst-CLI (`crates/typst-cli`, Stand `main` @ `695ff9b`,
 2026-12-03; Workspace-Version 0.15.1 = aktuelle Version auf crates.io).
 
+> **Stand der Umsetzung.** Dies ist das Planungsdokument; der Code weicht in
+> Namen und Aufteilung ab:
+>
+> | Plan                       | Umgesetzt                                                                 |
+> | -------------------------- | ------------------------------------------------------------------------- |
+> | `HiveWorld`, `HiveFiles`   | `PreviewWorld`, `Files` in `crates/typst-gpui/src/world.rs`               |
+> | `src/typst/watch.rs`       | Compile-Thread: `crates/typst-gpui/src/service.rs`                        |
+> | Watcher (Phase 2, `notify`) | `src/watcher.rs` beobachtet den ganzen Arbeitsordner (nicht nur `world.dependencies()`); `Hive::on_disk_changes` stößt `Preview::recompile` an |
+> | `SetWatching(bool)`        | gibt es nicht: die Vorschau kompiliert immer bei Änderungen               |
+> | PDF-Export                 | noch nicht umgesetzt                                                      |
+
 ---
 
 ## 1. Wie die Typst-CLI aufgebaut ist

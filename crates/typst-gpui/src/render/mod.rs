@@ -133,8 +133,8 @@ pub(crate) struct Painter<'a> {
 
 /// Paints `frame` with its origin mapped through `ts`.
 ///
-/// Owned by the core: groups (transform, clip), dispatch to the item
-/// painters, raster fallback.
+/// Handles groups (transform, clip) itself and dispatches items to the
+/// painters in `text`, `shape` and `raster`, with the raster fallback.
 pub(crate) fn paint_frame(frame: &Frame, ts: Affine, painter: &mut Painter) {
     for (pos, item) in frame.items() {
         let item_ts = ts.pre_translate(*pos);

@@ -1,7 +1,5 @@
 //! Shapes: lines, rectangles and curves painted as GPUI quads and paths.
 //!
-//! Owned by the shape agent. See the module contract in `render/mod.rs`.
-//!
 //! Two routes:
 //!
 //! - **Quads:** a `Rect` under an axis-aligned transform with solid paints

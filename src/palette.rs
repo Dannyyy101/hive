@@ -8,12 +8,15 @@ use std::{ops::Range, path::PathBuf};
 
 use gpui::{
     App, Bounds, ClickEvent, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, KeyBinding, MouseButton, Pixels, SharedString, UTF16Selection, Window,
-    actions, canvas, div, prelude::*, px, rgb,
+    FocusHandle, Focusable, KeyBinding, MouseButton, Pixels, SharedString, Task, UTF16Selection,
+    Window, actions, canvas, div, prelude::*, px, rgb,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::{text, theme, workspace};
+use crate::{
+    text, theme, ui_text,
+    workspace::{self, FuzzyQuery},
+};
 
 actions!(
     palette,
@@ -54,9 +57,9 @@ impl Command {
 
     fn label(self) -> &'static str {
         match self {
-            Command::Create => "File: Create File",
-            Command::Delete => "File: Delete File",
-            Command::Save => "File: Save",
+            Command::Create => ui_text::CMD_CREATE,
+            Command::Delete => ui_text::CMD_DELETE,
+            Command::Save => ui_text::CMD_SAVE,
         }
     }
 
@@ -95,7 +98,8 @@ pub enum PaletteEvent {
 }
 
 enum Item {
-    File(String),
+    /// Index into the palette's file list.
+    File(usize),
     Command(Command),
 }
 
@@ -103,8 +107,11 @@ pub struct Palette {
     focus_handle: FocusHandle,
     root: PathBuf,
     mode: Mode,
-    /// Workspace files, loaded the first time a file list is needed.
+    /// Workspace files, listed in the background the first time a file
+    /// list is needed; `None` until then.
     files: Option<Vec<String>>,
+    /// The running listing, if any.
+    loading: Option<Task<()>>,
     /// The search field. The cursor always sits at its end.
     query: String,
     /// Text being composed by an IME; always a suffix of `query`.
@@ -130,6 +137,7 @@ impl Palette {
             root,
             mode: Mode::Files,
             files: None,
+            loading: None,
             query: String::new(),
             marked: None,
             items: Vec::new(),
@@ -141,13 +149,31 @@ impl Palette {
     }
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        if matches!(mode, Mode::Files | Mode::PickDelete) && self.files.is_none() {
-            self.files = Some(workspace::list_files(&self.root));
+        if matches!(mode, Mode::Files | Mode::PickDelete)
+            && self.files.is_none()
+            && self.loading.is_none()
+        {
+            self.load_files(cx);
         }
         self.mode = mode;
         self.query.clear();
         self.marked = None;
         self.update_items(cx);
+    }
+
+    /// Lists the workspace off the UI thread; big trees take a while.
+    fn load_files(&mut self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let listing = cx.background_spawn(async move { workspace::list_files(&root) });
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let files = listing.await;
+            this.update(cx, |this, cx| {
+                this.files = Some(files);
+                this.loading = None;
+                this.update_items(cx);
+            })
+            .ok();
+        }));
     }
 
     fn update_items(&mut self, cx: &mut Context<Self>) {
@@ -156,13 +182,14 @@ impl Palette {
                 let files = self.files.as_deref().unwrap_or_default();
                 workspace::fuzzy_filter(files, &self.query)
                     .into_iter()
-                    .map(|file| Item::File(file.to_string()))
+                    .map(Item::File)
                     .collect()
             }
             Mode::Commands => {
+                let query = FuzzyQuery::new(&self.query);
                 let mut commands: Vec<(i64, Command)> = Command::ALL
                     .into_iter()
-                    .filter_map(|c| workspace::fuzzy_score(c.label(), &self.query).map(|s| (s, c)))
+                    .filter_map(|c| query.score(c.label()).map(|s| (s, c)))
                     .collect();
                 // Keep the declared order unless the query says otherwise.
                 if !self.query.trim().is_empty() {
@@ -227,11 +254,13 @@ impl Palette {
                     return;
                 };
                 match (item, &self.mode) {
-                    (Item::File(path), Mode::PickDelete) => {
-                        let path = path.clone();
+                    (&Item::File(index), Mode::PickDelete) => {
+                        let path = self.file(index).to_string();
                         self.set_mode(Mode::ConfirmDelete(path), cx);
                     }
-                    (Item::File(path), _) => cx.emit(PaletteEvent::Open(path.clone())),
+                    (&Item::File(index), _) => {
+                        cx.emit(PaletteEvent::Open(self.file(index).to_string()));
+                    }
                     (Item::Command(Command::Create), _) => self.set_mode(Mode::CreateFile, cx),
                     (Item::Command(Command::Delete), _) => self.set_mode(Mode::PickDelete, cx),
                     (Item::Command(Command::Save), _) => cx.emit(PaletteEvent::Save),
@@ -244,26 +273,33 @@ impl Palette {
         }
     }
 
+    fn file(&self, index: usize) -> &str {
+        self.files
+            .as_ref()
+            .and_then(|files| files.get(index))
+            .map_or("", String::as_str)
+    }
+
     fn placeholder(&self) -> &'static str {
         match self.mode {
-            Mode::Files => "Datei suchen …",
-            Mode::Commands => "Befehl suchen …",
-            Mode::CreateFile => "Pfad der neuen Datei, z. B. notizen/idee.typ",
-            Mode::SaveAs => "Speichern unter, z. B. notizen/idee.typ",
-            Mode::PickDelete => "Zu löschende Datei suchen …",
+            Mode::Files => ui_text::FIND_FILE,
+            Mode::Commands => ui_text::FIND_COMMAND,
+            Mode::CreateFile => ui_text::NEW_FILE_PATH,
+            Mode::SaveAs => ui_text::SAVE_AS_PATH,
+            Mode::PickDelete => ui_text::FIND_FILE_TO_DELETE,
             Mode::ConfirmDelete(_) => "",
         }
     }
 
     /// Explanation shown under the field in modes without a list.
     fn message(&self) -> Option<String> {
-        let root = self.root.display();
         match &self.mode {
-            Mode::CreateFile => Some(format!("Enter legt die Datei in {root} an.")),
-            Mode::SaveAs => Some(format!("Enter speichert in {root}.")),
-            Mode::ConfirmDelete(path) => Some(format!(
-                "„{path}“ endgültig löschen? Enter löscht, Esc bricht ab."
-            )),
+            Mode::CreateFile => Some(ui_text::create_hint(&self.root)),
+            Mode::SaveAs => Some(ui_text::save_as_hint(&self.root)),
+            Mode::ConfirmDelete(path) => Some(ui_text::confirm_delete(path)),
+            Mode::Files | Mode::PickDelete if self.loading.is_some() => {
+                Some(ui_text::LOADING_FILES.to_string())
+            }
             _ => None,
         }
     }
@@ -314,10 +350,13 @@ impl Palette {
 
     fn row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (label, detail, hint) = match &self.items[index] {
-            Item::File(path) => match path.rsplit_once('/') {
-                Some((dir, name)) => (name.to_string(), Some(dir.to_string()), None),
-                None => (path.clone(), None, None),
-            },
+            &Item::File(file) => {
+                let path = self.file(file);
+                match path.rsplit_once('/') {
+                    Some((dir, name)) => (name.to_string(), Some(dir.to_string()), None),
+                    None => (path.to_string(), None, None),
+                }
+            }
             Item::Command(command) => (command.label().to_string(), None, command.shortcut()),
         };
 
@@ -491,14 +530,14 @@ impl Render for Palette {
             })
             .when(has_list, |palette| {
                 palette.child(div().flex().flex_col().py_1().children(rows).when(
-                    self.items.is_empty(),
+                    self.items.is_empty() && self.loading.is_none(),
                     |list| {
                         list.child(
                             div()
                                 .px_3()
                                 .py_1p5()
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child("Keine Treffer"),
+                                .child(ui_text::NO_MATCHES),
                         )
                     },
                 ))
