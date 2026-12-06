@@ -99,6 +99,25 @@ pub enum Style {
     /// While the node is closed, every line the range touches is drawn as
     /// a horizontal rule (a thematic break, `---`).
     Rule,
+    /// Syntax highlighting: drawn in the color for this kind of syntax.
+    /// Where highlights nest, the inner one wins.
+    Syntax(Syntax),
+}
+
+/// What a highlighted range of source is, for its color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Syntax {
+    /// Headings, list markers.
+    Markup,
+    Keyword,
+    Function,
+    String,
+    Number,
+    /// Escapes, shorthands, labels and references.
+    Constant,
+    Math,
+    Comment,
+    Error,
 }
 
 impl Decorations {

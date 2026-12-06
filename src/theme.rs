@@ -4,6 +4,8 @@
 //! The only place colors are defined: views use these constants, and the
 //! previews get them through [`preview_colors`] and [`markdown_colors`].
 
+use crate::editor::Syntax;
+
 /// Window background.
 pub const BG: u32 = 0x12131a;
 /// Raised areas: sidebar, buttons, bars.
@@ -30,6 +32,22 @@ pub const MATCH_ACTIVE: u32 = (ACCENT << 8) | 0x28;
 pub const TILE: u32 = 0x1c1f26;
 /// Outlines of the decorative grid, faded further out.
 pub const TILE_BORDER: u32 = 0x363a4a;
+
+/// Syntax highlighting in the editor, by what the source is. Muted enough
+/// that prose in the default text color stays what the eye follows.
+pub fn syntax(syntax: Syntax) -> u32 {
+    match syntax {
+        Syntax::Markup => ACCENT,
+        Syntax::Keyword => 0xc49bf0,
+        Syntax::Function => 0x7fb4f5,
+        Syntax::String => 0x9fd18b,
+        Syntax::Number => 0xf09a6c,
+        Syntax::Constant => 0x6fd3d6,
+        Syntax::Math => 0x6fd3d6,
+        Syntax::Comment => TEXT_MUTED,
+        Syntax::Error => ERROR,
+    }
+}
 
 /// The notes' own color, for their icon, outline and glow.
 pub const TINT_NOTES: u32 = ACCENT;

@@ -15,7 +15,7 @@
 
 use std::ops::Range;
 
-use super::decoration::{Decorations, Style};
+use super::decoration::{Decorations, Style, Syntax};
 
 /// A position in the display: a line and a byte column into its text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -45,6 +45,7 @@ pub struct RunStyle {
 pub enum TextColor {
     #[default]
     Text,
+    Syntax(Syntax),
     Link,
     Muted,
 }
@@ -65,6 +66,12 @@ impl RunStyle {
             Style::Link => {
                 self.color = self.color.max(TextColor::Link);
                 self.underline = true;
+            }
+            // Applied outer to inner, so the inner highlight wins.
+            Style::Syntax(syntax) => {
+                if matches!(self.color, TextColor::Text | TextColor::Syntax(_)) {
+                    self.color = TextColor::Syntax(syntax);
+                }
             }
         }
     }

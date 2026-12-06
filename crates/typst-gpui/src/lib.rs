@@ -17,6 +17,7 @@
 //! everything else (imports, images, packages) from disk.
 
 mod compile;
+pub mod live;
 mod preview;
 mod render;
 mod selection;
