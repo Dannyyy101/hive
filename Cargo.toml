@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/typst-gpui"]
+members = ["crates/markdown-gpui", "crates/typst-gpui"]
 
 [workspace.dependencies]
 # Exact pin: render/text.rs transmutes into a private GPUI type (GlyphId),
@@ -15,6 +15,7 @@ rust-version = "1.100"
 [dependencies]
 futures = "0.3.34"
 gpui.workspace = true
+markdown-gpui = { path = "crates/markdown-gpui" }
 notify = "9.0.0"
 regex = "1"
 thiserror = "2.0.21"
