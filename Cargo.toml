@@ -5,12 +5,22 @@ members = ["crates/markdown-gpui", "crates/typst-gpui"]
 # Exact pin: render/text.rs transmutes into a private GPUI type (GlyphId),
 # so every GPUI update must be checked by hand before bumping this.
 gpui = "=0.2.2"
+# On Linux, gpui 0.2.2 pulls in xattr 0.2.3 (through zed-async-tar), which
+# uses `libc::ENOATTR`; libc removed that constant in 0.2.190. Cargo.lock
+# therefore holds libc at 0.2.189 and mio (needs libc ^0.2.190 from 1.2.5)
+# at 1.2.4. `cargo update` undoes that and breaks the Linux CI job; pin
+# them again with
+#   cargo update -p mio --precise 1.2.4 && cargo update -p libc --precise 0.2.189
+# until a GPUI update drops xattr 0.2.
 
 [package]
 name = "hive"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT"
+# Ships as an app (GitHub Releases), not on crates.io.
+publish = false
 
 [dependencies]
 futures = "0.3.34"
@@ -27,6 +37,15 @@ unicode-segmentation = "1"
 # usable without slowing down iteration on our own crates.
 [profile.dev.package."*"]
 opt-level = 2
+
+# What `cargo build --release` ships (release.yml). Whole-program
+# optimization keeps GPUI/Typst's large tree small and fast; debug symbols
+# stay out of the archives. Panics still unwind, so crash messages keep
+# working.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Sets the Dock icon at startup (src/dock_icon.rs). Already in the tree

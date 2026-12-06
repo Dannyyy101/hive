@@ -5,26 +5,56 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request makes its running checks obsolete.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  # No debug info in CI: nobody attaches a debugger there, and it makes
+  # target/ (and with it every cache) several times larger and linking
+  # slower. Panics still print messages and line-less backtraces.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  check:
-    # Windows needs no extra system packages for GPUI (Linux would need
-    # Wayland/X11, xkbcommon, Vulkan and fontconfig headers).
-    runs-on: windows-latest
+  # Formatting doesn't depend on the platform, so it runs once.
+  fmt:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       # The toolchain (stable + rustfmt + clippy) comes from
       # rust-toolchain.toml; rustup installs it on first use.
+      - name: Format
+        run: cargo fmt --all --check
+
+  check:
+    strategy:
+      # One platform failing shouldn't hide whether the others pass.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Windows and macOS need nothing beyond the runner image (macOS uses
+      # Xcode's Metal compiler for GPUI's shaders).
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
+
       - name: Show toolchain
         run: rustup show
 
+      # The cache key includes the runner's OS, so each platform keeps its
+      # own copy of the large GPUI/Typst build. Only main saves it: pull
+      # requests restore main's cache, and the repository's 10 GB cache
+      # limit holds one copy per platform instead of one per branch.
       - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all --check
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -18,14 +18,18 @@ part of that change.
   - `feat/<issue-number>-<short-slug>` for features, e.g. `feat/1-undo-redo`
   - `fix/<issue-number>-<short-slug>` for bug fixes
   - `chore/<short-slug>` / `docs/<short-slug>` for everything else
+  - `chore/release-vX.Y.Z` for releases, created by
+    `packaging/prepare-release.sh` (see `docs/releasing.md`; only the
+    owner pushes release tags)
 - Keep a branch to one feature; unrelated changes go into their own branch.
 - When the work is done, push the branch and open a pull request against
   `main` with `gh pr create`:
   - Title in the style of the commits (`feat: …`, `fix: …`).
   - Description: what changed, why, how it was tested.
   - Reference the issue with `Closes #<number>`.
-- Before opening the PR, these must pass (CI runs the same checks, see
-  `.github/workflows/ci.yml`):
+- Before opening the PR, these must pass (CI runs the same checks on
+  Windows, macOS and Linux, see `.github/workflows/ci.yml`; code behind
+  `#[cfg(target_os = …)]` for another OS is only checked there):
   - `cargo fmt --all --check`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
   - `cargo test --workspace --locked`
