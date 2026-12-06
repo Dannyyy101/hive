@@ -14,7 +14,7 @@ use crate::links::{self, ImageSource, Target, WikiIndex};
 
 /// CommonMark plus GitHub's tables, task lists and strikethrough, and
 /// Obsidian's wiki links.
-const OPTIONS: Options = Options::ENABLE_TABLES
+pub(crate) const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_TASKLISTS)
     .union(Options::ENABLE_STRIKETHROUGH)
     .union(Options::ENABLE_WIKILINKS);
