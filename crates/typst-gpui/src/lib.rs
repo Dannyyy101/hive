@@ -26,5 +26,5 @@ mod slices;
 mod world;
 
 pub use compile::{Diagnostic, Severity};
-pub use preview::{Colors, Preview, bind_keys};
+pub use preview::{Colors, Diagnosed, Preview, bind_keys};
 pub use slices::BlockMap;

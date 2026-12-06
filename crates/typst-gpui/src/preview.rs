@@ -81,6 +81,17 @@ pub struct Colors {
     pub selection: u32,
 }
 
+/// The compiler's messages about one text of the main file, which their
+/// ranges point into.
+#[derive(Debug)]
+pub struct Diagnosed {
+    /// The main file, relative to the root, `/`-separated.
+    pub path: String,
+    pub text: String,
+    /// Only those with a range in `text`.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 enum Status {
     /// Nothing requested yet.
     Idle,
@@ -117,6 +128,8 @@ pub struct Preview {
     /// Internal link to scroll to on the next layout: page index and y (pt).
     jump_to: Option<(usize, f32)>,
     diagnostics: Vec<Diagnostic>,
+    /// The last compile's messages with a place in the main file.
+    diagnosed: Option<Arc<Diagnosed>>,
     status: Status,
     /// Last path and text sent, for recompiling when files on disk change.
     source: Option<(String, String)>,
@@ -169,6 +182,7 @@ impl Preview {
             pressed_link: None,
             jump_to: None,
             diagnostics: Vec::new(),
+            diagnosed: None,
             status: Status::Idle,
             source: None,
             inline: false,
@@ -210,6 +224,7 @@ impl Preview {
         self.pressed_link = None;
         self.jump_to = None;
         self.diagnostics.clear();
+        self.diagnosed = None;
         self.current_from = self.sent + 1;
     }
 
@@ -226,6 +241,12 @@ impl Preview {
         } else {
             cx.notify();
         }
+    }
+
+    /// The last compile's messages with a place in the main file, and the
+    /// text they are about.
+    pub fn diagnosed(&self) -> Option<Arc<Diagnosed>> {
+        self.diagnosed.clone()
     }
 
     /// The last document compiled inline, cut into blocks; `None` while
@@ -363,6 +384,18 @@ impl Preview {
                     .diagnostics
                     .iter()
                     .any(|d| d.severity == Severity::Error);
+                self.diagnosed = self.source.as_ref().map(|(path, _)| {
+                    Arc::new(Diagnosed {
+                        path: path.clone(),
+                        text: outcome.source,
+                        diagnostics: outcome
+                            .diagnostics
+                            .iter()
+                            .filter(|d| d.range.is_some())
+                            .cloned()
+                            .collect(),
+                    })
+                });
                 self.diagnostics = outcome.diagnostics;
                 self.status = if failed {
                     Status::Failed
@@ -376,7 +409,9 @@ impl Preview {
                     severity: Severity::Error,
                     message: error,
                     location: None,
+                    range: None,
                 }];
+                self.diagnosed = None;
                 self.status = Status::Failed;
             }
         }

@@ -71,7 +71,9 @@ to delete to the row's start / end.
 
 Opening a `.typ` file shows a live preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing. The source in
-the editor is syntax-highlighted.
+the editor is syntax-highlighted, and what the compiler complains about is
+underlined with a wavy line (red for errors, amber for warnings); a
+rendered block with an error in it is tinted red.
 
 `.md` files can get a rendered Markdown preview the same way: CommonMark with
 GitHub's tables, task lists and strikethrough, plus Obsidian-style wiki

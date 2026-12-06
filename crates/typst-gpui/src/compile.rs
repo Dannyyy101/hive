@@ -2,6 +2,7 @@
 //! UI thread (see `render`).
 
 use std::{
+    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -27,6 +28,8 @@ pub struct Diagnostic {
     pub message: String,
     /// `path:line:column` (1-based), if the message points into a file.
     pub location: Option<String>,
+    /// Where in the main file the message points, if it does.
+    pub range: Option<Range<usize>>,
 }
 
 /// A laid out document and its text index (or its blocks, compiled
@@ -46,6 +49,9 @@ pub struct Outcome {
     pub compiled: Option<Compiled>,
     pub diagnostics: Vec<Diagnostic>,
     pub duration: Duration,
+    /// The main file's text that was compiled, which the diagnostics'
+    /// ranges point into.
+    pub source: String,
 }
 
 pub fn compile(world: &PreviewWorld) -> Outcome {
@@ -76,10 +82,15 @@ pub fn compile(world: &PreviewWorld) -> Outcome {
     };
     diagnostics.extend(warnings.iter().map(|d| convert(world, d)));
 
+    let source = world
+        .source(world.main())
+        .map(|source| source.text().to_string())
+        .unwrap_or_default();
     Outcome {
         compiled,
         diagnostics,
         duration: start.elapsed(),
+        source,
     }
 }
 
@@ -98,7 +109,13 @@ fn convert(world: &PreviewWorld, diagnostic: &SourceDiagnostic) -> Diagnostic {
         message.push_str(&hint.v);
     }
 
+    let range = diagnostic
+        .span
+        .id()
+        .filter(|id| *id == world.main())
+        .and_then(|_| world.range(diagnostic.span));
     Diagnostic {
+        range,
         severity: match diagnostic.severity {
             diag::Severity::Error => Severity::Error,
             diag::Severity::Warning => Severity::Warning,
@@ -150,5 +167,6 @@ mod tests {
         let error = &outcome.diagnostics[0];
         assert_eq!(error.severity, Severity::Error);
         assert_eq!(error.location.as_deref(), Some("doc.typ:2:2"));
+        assert_eq!(error.range, Some(6..10), "nope in the main file");
     }
 }

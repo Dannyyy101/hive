@@ -135,6 +135,16 @@ pub enum Style {
     /// Syntax highlighting: drawn in the color for this kind of syntax.
     /// Where highlights nest, the inner one wins.
     Syntax(Syntax),
+    /// What the compiler complains about: a wavy underline.
+    Problem(Problem),
+}
+
+/// A compiler message about a range of the text. Where they overlap, the
+/// error wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Problem {
+    Error,
+    Warning,
 }
 
 /// What a highlighted range of source is, for its color.

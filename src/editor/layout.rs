@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use super::{
-    decoration::Decorations,
+    decoration::{Decorations, Problem},
     display_map::{DisplayMap, DisplayPoint, Run, TextColor},
 };
 use crate::theme;
@@ -494,11 +494,24 @@ fn shape(
                 font,
                 color,
                 background_color: run.style.code_background.then(|| rgb(theme::BORDER).into()),
-                underline: run.style.underline.then_some(UnderlineStyle {
-                    color: Some(color),
-                    thickness: px(1.),
-                    wavy: false,
-                }),
+                underline: match run.style.problem {
+                    Some(problem) => Some(UnderlineStyle {
+                        color: Some(
+                            rgb(match problem {
+                                Problem::Error => theme::ERROR,
+                                Problem::Warning => theme::ACCENT,
+                            })
+                            .into(),
+                        ),
+                        thickness: px(1.),
+                        wavy: true,
+                    }),
+                    None => run.style.underline.then_some(UnderlineStyle {
+                        color: Some(color),
+                        thickness: px(1.),
+                        wavy: false,
+                    }),
+                },
                 strikethrough: run.style.strikethrough.then_some(StrikethroughStyle {
                     color: Some(color),
                     thickness: px(1.),

@@ -109,11 +109,19 @@ impl Notes {
                 this.sync_preview(cx);
                 cx.notify();
             }),
-            // Blocks compiled for the live editor are shown as they come.
+            // Blocks compiled for the live editor are shown as they come,
+            // and errors are underlined in the file they are about.
             cx.observe(&preview, |this, preview, cx| {
-                let blocks = preview.read(cx).blocks();
-                this.editor
-                    .update(cx, |editor, cx| editor.set_typst_blocks(blocks, cx));
+                let preview = preview.read(cx);
+                let blocks = preview.blocks();
+                let open = this.editor.read(cx).document().path.as_ref();
+                let diagnosed = preview
+                    .diagnosed()
+                    .filter(|diagnosed| open.is_some_and(|path| path.as_str() == diagnosed.path));
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_typst_blocks(blocks, cx);
+                    editor.set_diagnostics(diagnosed, cx);
+                });
             }),
             // Links in Markdown lead to other files, or create the note a
             // wiki link names.

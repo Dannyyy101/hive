@@ -15,7 +15,7 @@
 
 use std::ops::Range;
 
-use super::decoration::{Decorations, Style, Syntax};
+use super::decoration::{Decorations, Problem, Style, Syntax};
 
 /// A position in the display: a line and a byte column into its text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -37,6 +37,8 @@ pub struct RunStyle {
     /// On the inline code background.
     pub code_background: bool,
     pub color: TextColor,
+    /// Underlined with a wavy line.
+    pub problem: Option<Problem>,
 }
 
 /// The color of a run. Where styles overlap, the later variant wins: a
@@ -66,6 +68,9 @@ impl RunStyle {
             Style::Link => {
                 self.color = self.color.max(TextColor::Link);
                 self.underline = true;
+            }
+            Style::Problem(problem) => {
+                self.problem = Some(self.problem.map_or(problem, |p| p.min(problem)));
             }
             // Applied outer to inner, so the inner highlight wins.
             Style::Syntax(syntax) => {
