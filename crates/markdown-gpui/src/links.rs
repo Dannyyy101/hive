@@ -103,7 +103,9 @@ fn folder(path: &str) -> &str {
 }
 
 /// `path` joined onto `base`, with `.` and `..` resolved. `None` if it
-/// climbs out of the root or names nothing.
+/// climbs out of the root, names nothing, or holds a `:`: on Windows,
+/// `C:/…` and `C:x` name another drive, and joining them onto the root
+/// would replace it.
 fn normalize(base: &str, path: &str) -> Option<String> {
     let mut parts: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();
     for part in path.split(['/', '\\']) {
@@ -112,6 +114,7 @@ fn normalize(base: &str, path: &str) -> Option<String> {
             ".." => {
                 parts.pop()?;
             }
+            part if part.contains(':') => return None,
             part => parts.push(part),
         }
     }
@@ -228,22 +231,28 @@ fn split_heading(target: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Whether `name` ends in what looks like a file extension, i.e. names a
-/// file rather than a note. Notes may contain dots (`v1.2`), so digits
-/// alone don't count.
-fn has_extension(name: &str) -> bool {
-    let file_name = name.rsplit('/').next().unwrap_or(name);
-    file_name.rsplit_once('.').is_some_and(|(stem, extension)| {
-        !stem.is_empty()
-            && (1..=5).contains(&extension.len())
-            && extension.chars().all(|c| c.is_ascii_alphanumeric())
-            && !extension.chars().all(|c| c.is_ascii_digit())
+/// Extensions of pictures an embed (`![[…]]`) shows.
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "tif", "tiff",
+];
+
+/// Extensions of files that aren't notes, besides pictures. A wiki link
+/// to a missing file with one of these can't be created as a note.
+const OTHER_FILE_EXTENSIONS: &[&str] = &[
+    "pdf", "typ", "txt", "csv", "json", "html", "canvas", "mp3", "mp4", "mov", "wav", "webm",
+    "ogg", "zip",
+];
+
+fn has_extension(name: &str, extensions: &[&str]) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        extensions
+            .iter()
+            .any(|wanted| extension.eq_ignore_ascii_case(wanted))
     })
 }
 
 fn is_note(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".md") || lower.ends_with(".markdown")
+    has_extension(name, &["md", "markdown"])
 }
 
 /// Resolves the target of a wiki link (`[[Note]]`, `[[folder/Note#Heading]]`,
@@ -254,22 +263,26 @@ pub fn resolve_wiki(target: &str, current: &str, index: &WikiIndex) -> Target {
     if note.is_empty() {
         return heading.map_or(Target::None, |heading| Target::Heading(slug(heading)));
     }
-    let candidates = if has_extension(note) {
-        vec![note.to_string()]
+    // Names may contain dots (`John.Doe`, `v1.2`), so the note comes
+    // first and the name as written (`diagram.png`) second.
+    let note_name = if is_note(note) {
+        note.to_string()
     } else {
-        vec![format!("{note}.md"), note.to_string()]
+        format!("{note}.md")
     };
-    if let Some(path) = candidates.iter().find_map(|name| index.find(name, current)) {
+    if let Some(path) = [note_name.as_str(), note]
+        .into_iter()
+        .find_map(|name| index.find(name, current))
+    {
         // Headings in other notes aren't followed yet; the note opens at
         // its top.
         return Target::File(path.clone());
     }
-    match candidates.first() {
-        Some(name) if is_note(name) => {
-            normalize(folder(current), name).map_or(Target::None, Target::NewNote)
-        }
-        _ => Target::None,
+    // A missing picture or PDF can't be created as a note.
+    if has_extension(note, IMAGE_EXTENSIONS) || has_extension(note, OTHER_FILE_EXTENSIONS) {
+        return Target::None;
     }
+    normalize(folder(current), &note_name).map_or(Target::None, Target::NewNote)
 }
 
 /// Resolves an embed (`![[diagram.png]]`) found in the document at
@@ -287,12 +300,7 @@ pub fn resolve_wiki_image(target: &str, current: &str, index: &WikiIndex) -> Ima
 /// is shown as a link instead).
 pub fn is_image_name(name: &str) -> bool {
     let (name, _) = split_heading(name);
-    let lower = name.to_ascii_lowercase();
-    [
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".tif", ".tiff",
-    ]
-    .iter()
-    .any(|extension| lower.ends_with(extension))
+    has_extension(name, IMAGE_EXTENSIONS)
 }
 
 #[cfg(test)]
@@ -319,7 +327,9 @@ mod tests {
         assert_eq!(resolve_url("/b.md", "notes/a.md"), file("b.md"));
         assert_eq!(resolve_url("My%20Note.md", "a.md"), file("My Note.md"));
         assert_eq!(resolve_url("../../b.md", "notes/a.md"), Target::None);
-        assert_eq!(resolve_url("C:/x.md", "a.md"), file("C:/x.md"));
+        // Another drive on Windows; a `:` never names a file in the root.
+        assert_eq!(resolve_url("C:/x.md", "a.md"), Target::None);
+        assert_eq!(resolve_url("C:x.md", "a.md"), Target::None);
         assert_eq!(
             resolve_url("#Some Heading", "a.md"),
             Target::Heading("some-heading".into())
@@ -340,6 +350,14 @@ mod tests {
         assert_eq!(
             resolve_image("../../a.png", "notes/n.md"),
             ImageSource::Missing("../../a.png".into())
+        );
+        assert_eq!(
+            resolve_image("C:/Users/x/secret.png", "n.md"),
+            ImageSource::Missing("C:/Users/x/secret.png".into())
+        );
+        assert_eq!(
+            resolve_image("C:secret.png", "n.md"),
+            ImageSource::Missing("C:secret.png".into())
         );
         assert_eq!(
             resolve_image("data:image/png;base64,xx", "n.md"),
@@ -363,6 +381,8 @@ mod tests {
                 "notes/Ideas.md",
                 "notes/Inbox.md",
                 "notes/v1.2.md",
+                "notes/John.Doe.md",
+                "Meeting 12.Jan.md",
                 "assets/diagram.png",
             ]
             .map(String::from),
@@ -397,6 +417,15 @@ mod tests {
             file("notes/Ideas.md")
         );
         assert_eq!(resolve_wiki("v1.2", "x.md", &index), file("notes/v1.2.md"));
+        // Dots in a name don't make it a file of another kind.
+        assert_eq!(
+            resolve_wiki("John.Doe", "x.md", &index),
+            file("notes/John.Doe.md")
+        );
+        assert_eq!(
+            resolve_wiki("meeting 12.jan", "x.md", &index),
+            file("Meeting 12.Jan.md")
+        );
         assert_eq!(
             resolve_wiki("diagram.png", "x.md", &index),
             file("assets/diagram.png")
@@ -424,8 +453,14 @@ mod tests {
             resolve_wiki("New.md", "x.md", &index),
             Target::NewNote("New.md".into())
         );
+        assert_eq!(
+            resolve_wiki("Jane.Doe", "x.md", &index),
+            Target::NewNote("Jane.Doe.md".into())
+        );
         // Missing files that aren't notes can't be created.
         assert_eq!(resolve_wiki("missing.pdf", "x.md", &index), Target::None);
+        assert_eq!(resolve_wiki("missing.PNG", "x.md", &index), Target::None);
+        assert_eq!(resolve_wiki("C:/Note", "x.md", &index), Target::None);
         assert_eq!(resolve_wiki("../../up", "x.md", &index), Target::None);
     }
 
