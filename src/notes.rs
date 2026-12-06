@@ -75,8 +75,13 @@ impl Notes {
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
         let markdown = cx.new(|_| MarkdownPreview::new(root.clone(), theme::markdown_colors()));
         let subscriptions = vec![
-            cx.subscribe_in(&editor, window, |_, _, event, window, cx| match event {
+            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Close => window.dispatch_action(Box::new(BackToComb), cx),
+                // Resolved like a click in the Markdown preview, which
+                // knows the workspace's notes.
+                EditorEvent::FollowLink(link) => this
+                    .markdown
+                    .update(cx, |preview, cx| preview.follow_link(link, cx)),
             }),
             // The header shows the file name and unsaved state; the preview
             // follows the text.

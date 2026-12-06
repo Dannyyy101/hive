@@ -9,12 +9,15 @@ use std::{
 };
 
 use gpui::{
-    Bounds, Font, Hsla, PaintQuad, Pixels, Point, Rgba, SharedString, TextRun, UnderlineStyle,
-    Window, WrappedLine, fill, point, px,
+    Bounds, Font, FontStyle, FontWeight, Hsla, PaintQuad, Pixels, Point, Rgba, SharedString,
+    StrikethroughStyle, TextRun, UnderlineStyle, Window, WrappedLine, fill, point, px, rgb,
 };
 
-use super::display_map::{DisplayMap, DisplayPoint, Run};
-use crate::buffer::Buffer;
+use super::{
+    decoration::Decorations,
+    display_map::{DisplayMap, DisplayPoint, Run, TextColor},
+};
+use crate::theme;
 
 /// The shaped text of one frame plus where it sits on screen.
 pub(super) struct TextLayout {
@@ -216,21 +219,12 @@ pub(super) struct ShapeKey {
     pub document: u64,
     pub revision: u64,
     pub marked: Option<Range<usize>>,
+    /// Bumped whenever the decorations are made anew.
+    pub decorations: u64,
+    /// The decorated nodes that show their markers (sorted indices).
+    pub open: Vec<usize>,
     pub style: ShapeStyle,
     pub line_height: Pixels,
-}
-
-impl ShapeKey {
-    /// The key for `buffer`'s current text, shown as document `document`.
-    pub fn new(document: u64, buffer: &Buffer, style: ShapeStyle, line_height: Pixels) -> Self {
-        Self {
-            document,
-            revision: buffer.revision(),
-            marked: buffer.marked(),
-            style,
-            line_height,
-        }
-    }
 }
 
 /// The editor's text style and width: everything shaping depends on
@@ -244,21 +238,34 @@ pub(super) struct ShapeStyle {
     pub color: Hsla,
 }
 
-/// A shaped display line, with the text and runs it was shaped from.
+/// A shaped display line, with what it was shaped from.
 struct Shaped {
     text: String,
     runs: Vec<Run>,
+    heading: Option<u8>,
     line: WrappedLine,
 }
 
-/// The cache key for a display line: a hash of its text and runs, so
-/// looking a line up allocates nothing. Hits are confirmed against the
-/// stored text and runs.
-fn text_hash(text: &str, runs: &[Run]) -> u64 {
+/// The cache key for a display line: a hash of its text, runs and size,
+/// so looking a line up allocates nothing. Hits are confirmed against the
+/// stored values.
+fn text_hash(text: &str, runs: &[Run], heading: Option<u8>) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     runs.hash(&mut hasher);
+    heading.hash(&mut hasher);
     hasher.finish()
+}
+
+/// How much larger than body text a heading of `level` is shown.
+fn scale(heading: Option<u8>) -> f32 {
+    match heading {
+        Some(1) => 1.6,
+        Some(2) => 1.4,
+        Some(3) => 1.2,
+        Some(4) => 1.1,
+        _ => 1.,
+    }
 }
 
 /// The display map and shaped lines kept across frames: a frame that only
@@ -274,11 +281,12 @@ pub(super) struct ShapeCache {
 }
 
 impl ShapeCache {
-    /// The display map for `text` and its shaped lines.
+    /// The display map for `text` with `decorations` and its shaped lines.
     pub fn layout(
         &mut self,
         key: ShapeKey,
         text: &str,
+        decorations: &Decorations,
         window: &mut Window,
     ) -> (Rc<DisplayMap>, Rc<Vec<Line>>) {
         if self.key.as_ref() == Some(&key) {
@@ -293,13 +301,15 @@ impl ShapeCache {
         };
         let mut by_text = HashMap::with_capacity(previous.len());
 
-        let map = DisplayMap::new(text, key.marked.clone());
+        let map = DisplayMap::decorated(text, key.marked.clone(), decorations, &key.open);
         let mut lines = Vec::with_capacity(map.lines().len());
         let mut top = px(0.);
         for display in map.lines() {
-            let (text, runs) = (&display.text, &display.runs);
-            let hash = text_hash(text, runs);
-            let is_hit = |shaped: &Shaped| shaped.text == *text && shaped.runs == *runs;
+            let (text, runs, heading) = (&display.text, &display.runs, display.heading);
+            let hash = text_hash(text, runs, heading);
+            let is_hit = |shaped: &Shaped| {
+                shaped.text == *text && shaped.runs == *runs && shaped.heading == heading
+            };
             let shaped = if let Some(shaped) = by_text.get(&hash).filter(|s| is_hit(s)) {
                 WrappedLine::clone(&shaped.line)
             } else {
@@ -307,12 +317,13 @@ impl ShapeCache {
                     .remove(&hash)
                     .filter(is_hit)
                     .map(|shaped| shaped.line)
-                    .unwrap_or_else(|| shape(text, runs, &key.style, window));
+                    .unwrap_or_else(|| shape(text, runs, heading, &key.style, window));
                 // On a hash collision the later line wins; the earlier
                 // one is just shaped again next time.
                 let shaped = Shaped {
                     text: text.clone(),
                     runs: runs.clone(),
+                    heading,
                     line: line.clone(),
                 };
                 by_text.insert(hash, shaped);
@@ -320,7 +331,7 @@ impl ShapeCache {
             };
             let line = Line {
                 top,
-                line_height: key.line_height,
+                line_height: key.line_height * scale(heading),
                 shaped,
             };
             top += line.height();
@@ -335,28 +346,55 @@ impl ShapeCache {
     }
 }
 
-/// Shapes one display line (no `\n`), soft-wrapped to the style's width.
-fn shape(text: &str, runs: &[Run], style: &ShapeStyle, window: &mut Window) -> WrappedLine {
+/// Shapes one display line (no `\n`), soft-wrapped to the style's width,
+/// larger if it belongs to a heading.
+fn shape(
+    text: &str,
+    runs: &[Run],
+    heading: Option<u8>,
+    style: &ShapeStyle,
+    window: &mut Window,
+) -> WrappedLine {
     let runs: Vec<TextRun> = runs
         .iter()
-        .map(|run| TextRun {
-            len: run.len,
-            font: style.font.clone(),
-            color: style.color,
-            background_color: None,
-            underline: run.style.underline.then_some(UnderlineStyle {
-                color: Some(style.color),
-                thickness: px(1.),
-                wavy: false,
-            }),
-            strikethrough: None,
+        .map(|run| {
+            let mut font = style.font.clone();
+            if run.style.monospace {
+                font.family = markdown_gpui::MONO.into();
+            }
+            if run.style.bold {
+                font.weight = FontWeight::BOLD;
+            }
+            if run.style.italic {
+                font.style = FontStyle::Italic;
+            }
+            let color: Hsla = match run.style.color {
+                TextColor::Text => style.color,
+                TextColor::Link => rgb(theme::ACCENT).into(),
+                TextColor::Muted => rgb(theme::TEXT_MUTED).into(),
+            };
+            TextRun {
+                len: run.len,
+                font,
+                color,
+                background_color: run.style.code_background.then(|| rgb(theme::BORDER).into()),
+                underline: run.style.underline.then_some(UnderlineStyle {
+                    color: Some(color),
+                    thickness: px(1.),
+                    wavy: false,
+                }),
+                strikethrough: run.style.strikethrough.then_some(StrikethroughStyle {
+                    color: Some(color),
+                    thickness: px(1.),
+                }),
+            }
         })
         .collect();
     window
         .text_system()
         .shape_text(
             SharedString::from(text.to_string()),
-            style.font_size,
+            style.font_size * scale(heading),
             &runs,
             Some(style.width),
             None,

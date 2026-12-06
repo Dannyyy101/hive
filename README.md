@@ -45,6 +45,11 @@ yet creates it. Images from the web aren't loaded, so opening a note
 never contacts other hosts; clicking their placeholder opens them in the
 browser.
 
+In the editor itself, `.md` files are edited live: headings, emphasis,
+inline code, links and list bullets are shown rendered, and only the
+element under the cursor shows its Markdown syntax. `Ctrl+Click` (`Cmd+Click`
+on macOS) on a link follows it like a click in the preview.
+
 First build pulls in the whole GPUI tree and takes a while; later builds are
 incremental.
 
@@ -58,7 +63,7 @@ incremental.
 | `src/module.rs` | `Module` trait: name, icon, tint, tile kind, summary, full view |
 | `src/notes.rs`  | Notes module: editor and preview, file operations, changes on disk |
 | `src/placeholder.rs` | Tiles without a module yet: “coming soon” and “+” |
-| `src/editor.rs` | Multi-line text editor (wrapping, selection, IME)  |
+| `src/editor/`   | Multi-line text editor (wrapping, selection, IME); display map and live Markdown decorations |
 | `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
 | `src/search.rs` | Plain and regex search, replacements, match navigation |
 | `src/honeycomb.rs` | Axial hex grid of equal tiles: fixed gap, fading decoration, scaling, hit testing |
@@ -67,7 +72,7 @@ incremental.
 | `src/text.rs`   | UTF-8 ↔ UTF-16 offset conversion                   |
 | `src/theme.rs`  | Color palette                                      |
 | `src/assets.rs` | Bundled files for GPUI (icons from `assets/icons/`) |
-| `crates/markdown-gpui/` | Markdown → GPUI: parses on a background thread, resolves links and wiki links, draws one scrolling column |
+| `crates/markdown-gpui/` | Markdown → GPUI: parses on a background thread, resolves links and wiki links, draws one scrolling column; source nodes and markers for live editing |
 | `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
 | `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |

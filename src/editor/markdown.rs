@@ -1,0 +1,123 @@
+//! Live Markdown: the nodes [`markdown_gpui::live`] finds, as decorations.
+
+use markdown_gpui::live::{self, NodeKind};
+
+use super::decoration::{DecoratedNode, Decorations, Decorator, Marker, Style};
+
+pub struct Markdown;
+
+impl Decorator for Markdown {
+    fn decorate(&self, text: &str) -> Decorations {
+        let nodes = live::parse(text)
+            .into_iter()
+            .map(|node| {
+                let range = node.range.clone();
+                let styles = styles(&node.kind)
+                    .iter()
+                    .map(|style| match style {
+                        // Only the heading's own lines, not the line break
+                        // after it.
+                        Style::Heading(_) => (node.open_range.clone(), *style),
+                        _ => (range.clone(), *style),
+                    })
+                    .collect();
+                DecoratedNode {
+                    range: node.open_range,
+                    styles,
+                    markers: node
+                        .markers
+                        .into_iter()
+                        .map(|marker| Marker {
+                            range: marker.range,
+                            shown_as: marker.shown_as,
+                        })
+                        .collect(),
+                    link: match node.kind {
+                        NodeKind::Link(link) => Some(link),
+                        _ => None,
+                    },
+                }
+            })
+            .collect();
+        Decorations { nodes }
+    }
+}
+
+/// How a node of `kind` is shown, markers aside.
+fn styles(kind: &NodeKind) -> &'static [Style] {
+    match kind {
+        NodeKind::Heading(1) => &[Style::Heading(1)],
+        NodeKind::Heading(2) => &[Style::Heading(2)],
+        NodeKind::Heading(3) => &[Style::Heading(3)],
+        NodeKind::Heading(4) => &[Style::Heading(4)],
+        NodeKind::Heading(5) => &[Style::Heading(5)],
+        NodeKind::Heading(_) => &[Style::Heading(6)],
+        NodeKind::Strong => &[Style::Bold],
+        NodeKind::Emphasis => &[Style::Italic],
+        NodeKind::Strikethrough => &[Style::Strikethrough],
+        NodeKind::Code => &[Style::Code],
+        NodeKind::Link(_) => &[Style::Link],
+        NodeKind::Image => &[Style::Muted, Style::Italic],
+        // Monospace keeps a table's columns lined up.
+        NodeKind::CodeBlock | NodeKind::Table => &[Style::Monospace],
+        NodeKind::Html => &[Style::Muted],
+        NodeKind::Paragraph | NodeKind::ListItem | NodeKind::Quote | NodeKind::Rule => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::display_map::DisplayMap;
+
+    /// What a closed document shows, line by line.
+    fn shown(text: &str) -> Vec<String> {
+        let decorations = Markdown.decorate(text);
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        map.lines().iter().map(|line| line.text.clone()).collect()
+    }
+
+    #[test]
+    fn closed_nodes_are_shown_rendered() {
+        let text = "# Title\n\nSome **bold**, *em*, `code` and [a link](x.md).\n\n- one\n- [[Note|two]]\n\n> quoted\n";
+        assert_eq!(
+            shown(text),
+            [
+                "Title",
+                "",
+                "Some bold, em, code and a link.",
+                "",
+                "• one",
+                "• two",
+                "",
+                "│ quoted",
+                ""
+            ]
+        );
+    }
+
+    #[test]
+    fn the_node_under_the_cursor_shows_its_source() {
+        let text = "Some **bold** text";
+        let decorations = Markdown.decorate(text);
+        let open = decorations.open_nodes(&(7..7));
+        let map = DisplayMap::decorated(text, None, &decorations, &open);
+        assert_eq!(map.lines()[0].text, text);
+    }
+
+    #[test]
+    fn links_carry_their_destination() {
+        let decorations = Markdown.decorate("see [[Note|it]] here");
+        let link = decorations.link_at(12).expect("on the label");
+        assert_eq!((link.dest.as_str(), link.wiki), ("Note", true));
+    }
+
+    #[test]
+    fn headings_are_larger_only_on_their_own_lines() {
+        let text = "## Title\nbody";
+        let decorations = Markdown.decorate(text);
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        let levels: Vec<_> = map.lines().iter().map(|line| line.heading).collect();
+        assert_eq!(levels, [Some(2), None]);
+    }
+}

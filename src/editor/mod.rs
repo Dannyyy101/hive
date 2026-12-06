@@ -6,10 +6,15 @@
 //! goes through a [display map](display_map) (what is shown for each source
 //! line) into a [layout](layout) (shaped, soft-wrapped lines on screen),
 //! which the [element](element) paints.
+//!
+//! Markdown files are edited live: a [decorator](decoration) shows them
+//! rendered, with the syntax of the element under the cursor visible.
 
+mod decoration;
 mod display_map;
 mod element;
 mod layout;
+mod markdown;
 
 use std::{ops::Range, rc::Rc};
 
@@ -21,8 +26,10 @@ use gpui::{
 };
 
 use self::{
+    decoration::{Decorations, Decorator, Link},
     element::EditorElement,
-    layout::{ShapeCache, ShapeKey, TextLayout},
+    layout::{ShapeCache, ShapeKey, ShapeStyle, TextLayout},
+    markdown::Markdown,
 };
 use crate::{
     buffer::{AfterReplace, Buffer, Motion},
@@ -123,6 +130,8 @@ pub fn bind_keys(cx: &mut App) {
 pub enum EditorEvent {
     /// The user asked to leave the editor (escape).
     Close,
+    /// A link was Cmd/Ctrl+clicked.
+    FollowLink(Link),
 }
 
 /// The view around a [`Document`]: input, layout and painting. Text,
@@ -142,9 +151,38 @@ pub struct Editor {
     shape_cache: ShapeCache,
     /// Bumped whenever another document is shown.
     document_generation: u64,
+    /// How the text is shown; empty for languages without a decorator.
+    decorations: Rc<Decorations>,
+    /// Document generation, revision and decorator the decorations were
+    /// made for.
+    decorated: Option<(u64, u64, Option<DecoratorKind>)>,
+    /// Bumped whenever the decorations are made anew.
+    decorations_version: u64,
     find_bar: Entity<FindBar>,
     find: FindState,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Which [`Decorator`] a document is shown with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoratorKind {
+    Markdown,
+}
+
+impl DecoratorKind {
+    fn for_document(document: &Document) -> Option<Self> {
+        document
+            .path
+            .as_ref()
+            .filter(|path| path.is_markdown())
+            .map(|_| Self::Markdown)
+    }
+
+    fn decorator(self) -> &'static dyn Decorator {
+        match self {
+            Self::Markdown => &Markdown,
+        }
+    }
 }
 
 /// The editor's side of find and replace: where the find bar's query
@@ -204,6 +242,9 @@ impl Editor {
             layout: None,
             shape_cache: ShapeCache::default(),
             document_generation: 0,
+            decorations: Rc::default(),
+            decorated: None,
+            decorations_version: 0,
             find_bar,
             find: FindState::default(),
             _subscriptions: vec![subscription],
@@ -280,23 +321,55 @@ impl Editor {
         self.change(cx, |buffer| buffer.motion(motion, extend));
     }
 
-    /// The last frame's layout, brought up to date first if the text
-    /// changed since (e.g. several key repeats before a redraw), so offsets
-    /// of the current text are never looked up in an older display map.
+    /// Decorates the text again if it changed since the decorations were
+    /// made. Parsing runs synchronously; it is fast enough for every edit.
+    fn refresh_decorations(&mut self) {
+        let kind = DecoratorKind::for_document(&self.document);
+        let wanted = (self.document_generation, self.buffer().revision(), kind);
+        if self.decorated == Some(wanted) {
+            return;
+        }
+        self.decorations = Rc::new(
+            kind.map(|kind| kind.decorator().decorate(self.buffer().text()))
+                .unwrap_or_default(),
+        );
+        self.decorated = Some(wanted);
+        self.decorations_version += 1;
+    }
+
+    /// The key for laying out the current text with `style`: decorations
+    /// brought up to date, and the nodes under the selection open.
+    fn shape_key(&mut self, style: ShapeStyle, line_height: Pixels) -> ShapeKey {
+        self.refresh_decorations();
+        let buffer = self.buffer();
+        ShapeKey {
+            document: self.document_generation,
+            revision: buffer.revision(),
+            marked: buffer.marked(),
+            decorations: self.decorations_version,
+            open: self.decorations.open_nodes(&buffer.selection()),
+            style,
+            line_height,
+        }
+    }
+
+    /// The last frame's layout, brought up to date first if the text or
+    /// selection changed since (e.g. several key repeats before a redraw),
+    /// so offsets of the current text are never looked up in an older
+    /// display map.
     fn layout(&mut self, window: &mut Window) -> Option<Rc<TextLayout>> {
         let layout = self.layout.clone()?;
-        let key = ShapeKey::new(
-            self.document_generation,
-            &self.document.buffer,
-            layout.key.style.clone(),
-            layout.key.line_height,
-        );
+        let key = self.shape_key(layout.key.style.clone(), layout.key.line_height);
         if key == layout.key {
             return Some(layout);
         }
-        let shaped = self
-            .shape_cache
-            .layout(key.clone(), self.document.buffer.text(), window);
+        let decorations = self.decorations.clone();
+        let shaped = self.shape_cache.layout(
+            key.clone(),
+            self.document.buffer.text(),
+            &decorations,
+            window,
+        );
         let layout = Rc::new(TextLayout::new(layout.bounds, layout.scroll_y, key, shaped));
         self.layout = Some(layout.clone());
         Some(layout)
@@ -532,8 +605,15 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
-        self.is_selecting = true;
         let offset = self.offset_for_mouse(event.position, window);
+        // Cmd/Ctrl+click follows a link; a plain click places the cursor.
+        if event.modifiers.secondary()
+            && let Some(link) = self.decorations.link_at(offset)
+        {
+            cx.emit(EditorEvent::FollowLink(link.clone()));
+            return;
+        }
+        self.is_selecting = true;
         self.change(cx, |buffer| buffer.move_to(offset, event.modifiers.shift));
     }
 
@@ -775,6 +855,16 @@ mod tests {
         text: &str,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        file_with(None, text, cx)
+    }
+
+    /// An editor showing `text` as the file at `path`.
+    fn file_with<'a>(
+        path: Option<&str>,
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        let path = path.map(|path| RelPath::new(path).expect("valid path"));
         cx.update(|cx| {
             bind_keys(cx);
             find_bar::bind_keys(cx);
@@ -784,6 +874,7 @@ mod tests {
             let mut editor = Editor::new(window, cx);
             let document = Document {
                 buffer: Buffer::from_file(&text),
+                path,
                 ..Document::default()
             };
             editor.replace_document(document, cx);
@@ -882,6 +973,84 @@ mod tests {
             editor.move_vertically(true, false, window, cx);
         });
         assert_eq!(cursor(&editor, cx), 2, "up into the first line");
+    }
+
+    /// What line `ix` shows.
+    fn shown_line(editor: &Entity<Editor>, ix: usize, cx: &mut VisualTestContext) -> String {
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            layout.map.lines()[ix].text.clone()
+        })
+    }
+
+    /// Where the source `offset` is shown, in window coordinates, slightly
+    /// inside the character as a real click would be.
+    fn window_position(
+        editor: &Entity<Editor>,
+        offset: usize,
+        cx: &mut VisualTestContext,
+    ) -> Point<Pixels> {
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let target = layout.position_for_offset(offset);
+            layout.content_to_window(point(target.x + px(1.), target.y + px(2.)))
+        })
+    }
+
+    #[gpui::test]
+    fn markdown_is_shown_rendered_until_the_cursor_enters_a_node(cx: &mut TestAppContext) {
+        let text = "Some **bold** text\n\nend";
+        let (editor, cx) = file_with(Some("note.md"), text, cx);
+        move_cursor(&editor, text.len(), cx);
+        cx.run_until_parked();
+        assert_eq!(shown_line(&editor, 0, cx), "Some bold text");
+
+        // A click on the rendered `b` lands before it and opens the node.
+        let position = window_position(&editor, "Some **".len(), cx);
+        cx.simulate_click(position, gpui::Modifiers::none());
+        assert_eq!(cursor(&editor, cx), "Some **".len());
+        assert_eq!(shown_line(&editor, 0, cx), "Some **bold** text");
+
+        // Leaving the node closes it again; text files aren't decorated.
+        cx.simulate_keystrokes("down");
+        assert_eq!(shown_line(&editor, 0, cx), "Some bold text");
+        let (plain, cx) = file_with(Some("note.txt"), text, &mut cx.cx);
+        assert_eq!(shown_line(&plain, 0, cx), "Some **bold** text");
+    }
+
+    #[gpui::test]
+    fn arrow_keys_open_a_node_as_the_cursor_reaches_it(cx: &mut TestAppContext) {
+        let (editor, cx) = file_with(Some("note.md"), "ab *c*", cx);
+        cx.simulate_keystrokes("right");
+        assert_eq!(shown_line(&editor, 0, cx), "ab c");
+        cx.simulate_keystrokes("right right");
+        assert_eq!(cursor(&editor, cx), 3, "at the node's start");
+        assert_eq!(shown_line(&editor, 0, cx), "ab *c*");
+    }
+
+    #[gpui::test]
+    fn secondary_click_follows_a_link_without_moving_the_cursor(cx: &mut TestAppContext) {
+        let text = "see [[Other|the note]] here";
+        let (editor, cx) = file_with(Some("note.md"), text, cx);
+        let followed = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed = followed.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| {
+                if let EditorEvent::FollowLink(link) = event {
+                    observed.borrow_mut().push((link.dest.clone(), link.wiki));
+                }
+            })
+            .detach();
+        });
+
+        let on_link = window_position(&editor, text.find("note").expect("in text"), cx);
+        cx.simulate_click(on_link, gpui::Modifiers::secondary_key());
+        assert_eq!(*followed.borrow(), [("Other".to_string(), true)]);
+        assert_eq!(cursor(&editor, cx), 0, "the cursor stayed");
+
+        cx.simulate_click(on_link, gpui::Modifiers::none());
+        assert_eq!(followed.borrow().len(), 1, "a plain click doesn't follow");
+        assert_ne!(cursor(&editor, cx), 0);
     }
 
     #[gpui::test]
@@ -1039,8 +1208,9 @@ mod tests {
         let observed = closed.clone();
         cx.update(|_, cx| {
             cx.subscribe(&editor, move |_, event, _| {
-                let EditorEvent::Close = event;
-                observed.set(true);
+                if let EditorEvent::Close = event {
+                    observed.set(true);
+                }
             })
             .detach();
         });

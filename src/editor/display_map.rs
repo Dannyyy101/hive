@@ -7,12 +7,14 @@
 //! (byte offsets into the buffer) and the display (line plus byte column
 //! into that line's display text).
 //!
-//! For now every line is shown as it is, so the mapping is the identity.
-//! Live editing (#35) adds decorations that hide or replace parts of a
-//! line; they become atomic chunks, which the mapping below already
-//! handles.
+//! [Decorations](super::decoration) style parts of a line and hide or
+//! replace the markers of closed nodes; a replaced marker becomes an atomic
+//! chunk, which the cursor can't enter. Without decorations every offset
+//! maps to itself.
 
 use std::ops::Range;
+
+use super::decoration::{Decorations, Style};
 
 /// A position in the display: a line and a byte column into its text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -25,8 +27,45 @@ pub struct DisplayPoint {
 /// Hashable, so shaped lines can be cached by text plus style.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RunStyle {
-    /// Underlined, e.g. text an IME is composing.
+    /// Underlined: links, and text an IME is composing.
     pub underline: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub strikethrough: bool,
+    pub monospace: bool,
+    /// On the inline code background.
+    pub code_background: bool,
+    pub color: TextColor,
+}
+
+/// The color of a run. Where styles overlap, the later variant wins: a
+/// link's dimmed `](url)` marker is muted, not link-colored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TextColor {
+    #[default]
+    Text,
+    Link,
+    Muted,
+}
+
+impl RunStyle {
+    fn apply(&mut self, style: Style) {
+        match style {
+            Style::Bold | Style::Heading(_) => self.bold = true,
+            Style::Italic => self.italic = true,
+            Style::Strikethrough => self.strikethrough = true,
+            Style::Monospace => self.monospace = true,
+            Style::Code => {
+                self.monospace = true;
+                self.code_background = true;
+            }
+            Style::Muted => self.color = self.color.max(TextColor::Muted),
+            Style::Link => {
+                self.color = self.color.max(TextColor::Link);
+                self.underline = true;
+            }
+        }
+    }
 }
 
 /// `len` bytes of display text drawn with `style`.
@@ -45,10 +84,6 @@ enum ChunkKind {
     /// `...` → `…`): offsets inside snap to its ends. Said explicitly
     /// rather than inferred from the lengths, since a replacement can have
     /// the same byte length as its source.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "created by decorations from #37 on")
-    )]
     Atomic,
 }
 
@@ -69,6 +104,8 @@ pub struct DisplayLine {
     pub text: String,
     /// Style runs covering `text` exactly; never empty for non-empty text.
     pub runs: Vec<Run>,
+    /// The line belongs to a heading of this level, shown larger.
+    pub heading: Option<u8>,
     /// Sorted, gapless, covering both `source` and `text`; never empty.
     chunks: Vec<Chunk>,
 }
@@ -116,7 +153,9 @@ impl DisplayLine {
 
     /// The source offset for a display column; columns inside an atomic
     /// chunk go to whichever end is closer, the start on a tie. Where
-    /// chunks meet, text wins over an atomic chunk.
+    /// chunks meet, text wins over an atomic chunk, and the text starting
+    /// at the column over the text ending there: in `a **b**` shown as
+    /// `a b`, the column before `b` is the offset before `b`.
     fn offset_for_column(&self, column: usize) -> usize {
         let column = column.min(self.text.len());
         let first = self
@@ -127,7 +166,8 @@ impl DisplayLine {
         let chunk = touching
             .iter()
             .take_while(|chunk| chunk.display.start <= column)
-            .find(|chunk| chunk.kind == ChunkKind::Text)
+            .filter(|chunk| chunk.kind == ChunkKind::Text)
+            .last()
             .unwrap_or(&touching[0]);
         if chunk.kind == ChunkKind::Text {
             chunk.source.start + (column - chunk.display.start)
@@ -147,25 +187,79 @@ pub struct DisplayMap {
 }
 
 impl DisplayMap {
-    /// The display for `text`. `marked` is the range an IME is composing,
-    /// shown underlined.
+    /// The display for `text` without decorations. `marked` is the range
+    /// an IME is composing, shown underlined.
+    #[cfg(test)]
     pub fn new(text: &str, marked: Option<Range<usize>>) -> Self {
+        Self::decorated(text, marked, &Decorations::default(), &[])
+    }
+
+    /// The display for `text` with `decorations`, of which the nodes
+    /// `open` (sorted indices) show their markers.
+    pub fn decorated(
+        text: &str,
+        marked: Option<Range<usize>>,
+        decorations: &Decorations,
+        open: &[usize],
+    ) -> Self {
+        let (mut replacements, mut spans) = (Vec::new(), Vec::new());
+        for (ix, node) in decorations.nodes.iter().enumerate() {
+            let is_open = open.binary_search(&ix).is_ok();
+            spans.extend(node.styles.iter().cloned());
+            for marker in &node.markers {
+                spans.push((marker.range.clone(), Style::Muted));
+                if let Some(shown_as) = marker.shown_as.as_deref().filter(|_| !is_open) {
+                    replacements.push((marker.range.clone(), shown_as));
+                }
+            }
+        }
+        replacements.sort_by_key(|(range, _)| range.start);
+        spans.sort_by_key(|(range, _)| range.start);
+        // Overlapping replacements are a decorator bug; drop the later one
+        // rather than show garbage.
+        let mut end = 0;
+        replacements.retain(|(range, _)| {
+            let valid = range.start >= end
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
+                && !text[range.clone()].contains('\n');
+            debug_assert!(valid, "bad replacement {range:?}");
+            end = end.max(range.end);
+            valid
+        });
+
         let mut lines = Vec::new();
+        let (mut replacement, mut span) = (0, 0);
+        let mut spanning: Vec<(Range<usize>, Style)> = Vec::new();
         let mut start = 0;
         for line_text in text.split('\n') {
             let source = start..start + line_text.len();
-            let display = 0..line_text.len();
-            lines.push(DisplayLine {
-                runs: runs(line_text.len(), marked_within(marked.as_ref(), &source)),
-                text: line_text.to_string(),
-                chunks: vec![Chunk {
-                    source: source.clone(),
-                    display,
-                    kind: ChunkKind::Text,
-                }],
-                source,
+            start = source.end + 1;
+
+            let first = replacement;
+            while replacements
+                .get(replacement)
+                .is_some_and(|(range, _)| range.end <= source.end)
+            {
+                replacement += 1;
+            }
+            let mut line =
+                DisplayLine::with_replacements(text, &source, &replacements[first..replacement]);
+
+            spanning.retain(|(range, _)| range.end > source.start);
+            while let Some((range, style)) = spans.get(span).filter(|(r, _)| r.start <= source.end)
+            {
+                spanning.push((range.clone(), *style));
+                span += 1;
+            }
+            line.heading = spanning.iter().find_map(|(range, style)| match style {
+                Style::Heading(level) if range.start <= source.end && range.end > source.start => {
+                    Some(*level)
+                }
+                _ => None,
             });
-            start += line_text.len() + 1;
+            line.runs = line.runs(&spanning, marked.as_ref());
+            lines.push(line);
         }
         if cfg!(debug_assertions) {
             lines.iter().for_each(|line| line.check(text));
@@ -199,35 +293,107 @@ impl DisplayMap {
 
 impl Default for DisplayMap {
     fn default() -> Self {
-        DisplayMap::new("", None)
+        Self::decorated("", None, &Decorations::default(), &[])
     }
 }
 
-/// The part of `marked` inside the line at `line`, relative to the line.
-fn marked_within(marked: Option<&Range<usize>>, line: &Range<usize>) -> Option<Range<usize>> {
-    let marked = marked.filter(|m| m.start < line.end && m.end > line.start)?;
-    let start = marked.start.clamp(line.start, line.end) - line.start;
-    let end = marked.end.clamp(line.start, line.end) - line.start;
-    Some(start..end)
-}
+impl DisplayLine {
+    /// The line at `source` in `text`, with `replacements` (sorted, inside
+    /// the line) shown instead of their source. Runs are left empty.
+    fn with_replacements(
+        text: &str,
+        source: &Range<usize>,
+        replacements: &[(Range<usize>, &str)],
+    ) -> Self {
+        let mut shown = String::new();
+        let mut chunks = Vec::new();
+        let mut at = source.start;
+        let text_chunk = |range: Range<usize>, shown: &mut String, chunks: &mut Vec<Chunk>| {
+            let display = shown.len()..shown.len() + range.len();
+            shown.push_str(&text[range.clone()]);
+            chunks.push(Chunk {
+                source: range,
+                display,
+                kind: ChunkKind::Text,
+            });
+        };
+        for (range, replacement) in replacements {
+            if range.start > at {
+                text_chunk(at..range.start, &mut shown, &mut chunks);
+            }
+            let display = shown.len()..shown.len() + replacement.len();
+            shown.push_str(replacement);
+            chunks.push(Chunk {
+                source: range.clone(),
+                display,
+                kind: ChunkKind::Atomic,
+            });
+            at = range.end;
+        }
+        if at < source.end || chunks.is_empty() {
+            text_chunk(at..source.end, &mut shown, &mut chunks);
+        }
+        Self {
+            source: source.clone(),
+            text: shown,
+            runs: Vec::new(),
+            heading: None,
+            chunks,
+        }
+    }
 
-/// Style runs for a line of `len` bytes with `marked` underlined.
-fn runs(len: usize, marked: Option<Range<usize>>) -> Vec<Run> {
-    let plain = |len| Run {
-        len,
-        style: RunStyle::default(),
-    };
-    let Some(marked) = marked else {
-        return vec![plain(len)];
-    };
-    let underlined = Run {
-        len: marked.len(),
-        style: RunStyle { underline: true },
-    };
-    [plain(marked.start), underlined, plain(len - marked.end)]
-        .into_iter()
-        .filter(|run| run.len > 0)
-        .collect()
+    /// Style runs for the line from `spans` (source ranges, possibly
+    /// reaching beyond the line) and the IME's `marked` range.
+    fn runs(&self, spans: &[(Range<usize>, Style)], marked: Option<&Range<usize>>) -> Vec<Run> {
+        let clip = |range: &Range<usize>| -> Option<Range<usize>> {
+            let start = range.start.max(self.source.start);
+            let end = range.end.min(self.source.end);
+            (start < end).then(|| self.column_for_offset(start)..self.column_for_offset(end))
+        };
+        // Display ranges with how they change the style.
+        let mut styled: Vec<(Range<usize>, Option<Style>)> = spans
+            .iter()
+            .filter_map(|(range, style)| Some((clip(range)?, Some(*style))))
+            .collect();
+        // `None`: underlined as an IME composition.
+        styled.extend(marked.and_then(clip).map(|range| (range, None)));
+
+        let mut bounds: Vec<usize> = styled
+            .iter()
+            .flat_map(|(range, _)| [range.start, range.end])
+            .chain([0, self.text.len()])
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+
+        let mut runs: Vec<Run> = Vec::new();
+        for pair in bounds.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let mut style = RunStyle::default();
+            for (range, change) in &styled {
+                if range.start <= start && end <= range.end {
+                    match change {
+                        Some(change) => style.apply(*change),
+                        None => style.underline = true,
+                    }
+                }
+            }
+            match runs.last_mut() {
+                Some(last) if last.style == style => last.len += end - start,
+                _ => runs.push(Run {
+                    len: end - start,
+                    style,
+                }),
+            }
+        }
+        if runs.is_empty() {
+            runs.push(Run {
+                len: 0,
+                style: RunStyle::default(),
+            });
+        }
+        runs
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +490,7 @@ mod tests {
                 len: text.len(),
                 style: RunStyle::default(),
             }],
+            heading: None,
             text,
             chunks,
         };
@@ -380,5 +547,154 @@ mod tests {
     #[should_panic(expected = "text chunks show their source")]
     fn a_text_chunk_must_show_its_source() {
         decorated("abc", &[(0..3, "xyz", Text)]);
+    }
+
+    // --- Decorations ---------------------------------------------------------
+
+    use crate::editor::decoration::{DecoratedNode, Marker};
+
+    /// `**b**` at 2..7 in "a **b** c": bold, with hidden markers.
+    fn bold_node() -> DecoratedNode {
+        let hidden = |range| Marker {
+            range,
+            shown_as: Some(String::new()),
+        };
+        DecoratedNode {
+            range: 2..7,
+            styles: vec![(2..7, Style::Bold)],
+            markers: vec![hidden(2..4), hidden(5..7)],
+            link: None,
+        }
+    }
+
+    /// The line's runs as `(shown text, bold, muted)`.
+    fn styled(line: &DisplayLine) -> Vec<(&str, bool, bool)> {
+        let mut at = 0;
+        line.runs
+            .iter()
+            .map(|run| {
+                let text = &line.text[at..at + run.len];
+                at += run.len;
+                (text, run.style.bold, run.style.color == TextColor::Muted)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_closed_node_hides_its_markers() {
+        let text = "a **b** c";
+        let decorations = Decorations {
+            nodes: vec![bold_node()],
+        };
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        let line = &map.lines()[0];
+        assert_eq!(line.text, "a b c");
+        assert_eq!(
+            styled(line),
+            [
+                ("a ", false, false),
+                ("b", true, false),
+                (" c", false, false)
+            ]
+        );
+        // The hidden markers can't hold the cursor: offsets inside snap
+        // to the visible text.
+        assert_eq!(map.to_display(3), point(0, 2));
+        assert_eq!(map.to_display(4), point(0, 2));
+        assert_eq!(map.to_source(point(0, 2)), 4, "the `b`, not the marker");
+        assert_eq!(
+            map.to_source(point(0, 3)),
+            7,
+            "after the closing marker: the text that starts there"
+        );
+        assert_eq!(map.to_display(7), point(0, 3));
+    }
+
+    #[test]
+    fn an_open_node_shows_its_markers_dimmed() {
+        let text = "a **b** c";
+        let decorations = Decorations {
+            nodes: vec![bold_node()],
+        };
+        let map = DisplayMap::decorated(text, None, &decorations, &[0]);
+        let line = &map.lines()[0];
+        assert_eq!(line.text, text);
+        assert_eq!(
+            styled(line),
+            [
+                ("a ", false, false),
+                ("**", true, true),
+                ("b", true, false),
+                ("**", true, true),
+                (" c", false, false)
+            ]
+        );
+        assert_eq!(map.to_display(3), point(0, 3), "offsets map 1:1 again");
+    }
+
+    #[test]
+    fn replacements_show_other_text() {
+        let text = "- item
+- next";
+        let bullet = |start: usize| DecoratedNode {
+            range: start..start + 6,
+            markers: vec![Marker {
+                range: start..start + 2,
+                shown_as: Some("• ".into()),
+            }],
+            ..DecoratedNode::default()
+        };
+        let decorations = Decorations {
+            nodes: vec![bullet(0), bullet(7)],
+        };
+        let map = DisplayMap::decorated(text, None, &decorations, &[1]);
+        let shown: Vec<_> = map.lines().iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(shown, ["• item", "- next"]);
+        assert_eq!(map.to_display(2), point(0, "• ".len()));
+        assert_eq!(
+            map.to_source(point(0, 1)),
+            0,
+            "inside the bullet: its start"
+        );
+    }
+
+    #[test]
+    fn heading_lines_know_their_level() {
+        let text = "Title\n===\nbody";
+        let decorations = Decorations {
+            nodes: vec![DecoratedNode {
+                range: 0..9,
+                styles: vec![(0..9, Style::Heading(1))],
+                ..DecoratedNode::default()
+            }],
+        };
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        let levels: Vec<_> = map.lines().iter().map(|l| l.heading).collect();
+        assert_eq!(levels, [Some(1), Some(1), None]);
+    }
+
+    #[test]
+    fn styles_and_ime_marking_combine() {
+        let text = "a **b** c";
+        let decorations = Decorations {
+            nodes: vec![bold_node()],
+        };
+        let map = DisplayMap::decorated(text, Some(0..5), &decorations, &[0]);
+        let underlined: Vec<_> = map.lines()[0]
+            .runs
+            .iter()
+            .map(|run| (run.len, run.style.underline, run.style.bold))
+            .collect();
+        assert_eq!(
+            underlined,
+            [
+                (2, true, false),
+                (2, true, true),
+                (1, true, true),
+                (2, false, true),
+                (2, false, false)
+            ],
+            "the composition's end splits the bold run"
+        );
     }
 }
