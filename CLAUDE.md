@@ -18,6 +18,9 @@ part of that change.
   - `feat/<issue-number>-<short-slug>` for features, e.g. `feat/1-undo-redo`
   - `fix/<issue-number>-<short-slug>` for bug fixes
   - `chore/<short-slug>` / `docs/<short-slug>` for everything else
+  - `chore/release-vX.Y.Z` for releases, created by
+    `packaging/prepare-release.sh` (see `docs/releasing.md`; only the
+    owner pushes release tags)
 - Keep a branch to one feature; unrelated changes go into their own branch.
 - When the work is done, push the branch and open a pull request against
   `main` with `gh pr create`:

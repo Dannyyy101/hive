@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hive – third-party licenses</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1d1f2a; }
+  pre { white-space: pre-wrap; background: #f4f4f6; padding: 1rem; border-radius: 6px; font-size: 12px; }
+  li { margin: 0.1rem 0; }
+  h2 { margin-top: 2.5rem; border-top: 1px solid #ddd; padding-top: 1rem; }
+</style>
+</head>
+<body>
+<h1>Third-party licenses</h1>
+<p>Hive is licensed under the MIT License (see <code>LICENSE</code>). It includes
+the Rust crates listed below. Fonts and other files those crates bundle, and
+the icons Hive ships itself, come with further notices in this folder
+(<code>NOTICE-*</code>, <code>LICENSE-*</code>).</p>
+
+<h2>Overview</h2>
+<ul>
+{{#each overview}}
+  <li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+{{/each}}
+</ul>
+
+{{#each licenses}}
+<h2 id="{{id}}">{{name}}</h2>
+<p>Used by:</p>
+<ul>
+{{#each used_by}}
+  <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</body>
+</html>

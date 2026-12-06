@@ -1,0 +1,200 @@
+name: Release
+
+# A pushed tag vX.Y.Z builds Hive for every platform and creates a *draft*
+# GitHub Release; the owner reviews it and publishes it by hand.
+# docs/releasing.md has the whole flow.
+#
+# Pull requests that change the release setup, and manual runs, do a dry
+# run: everything up to the archives (kept as workflow artifacts), no
+# release. It builds from scratch (~30 min), so it doesn't run for every
+# dependency change.
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/**
+      - packaging/**
+      - cliff.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # find the CI run of the tagged commit
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the tag must be checked against main's history
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml version: $version"
+
+      - name: Tag matches Cargo.toml and is on main
+        if: github.ref_type == 'tag'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match the version in Cargo.toml ($VERSION)."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME points to a commit that isn't on main."
+            exit 1
+          fi
+
+      - name: Changelog has a section for this version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if packaging/release-notes.sh "$VERSION" > /dev/null; then
+            echo "CHANGELOG.md has notes for $VERSION."
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            exit 1
+          else
+            echo "::notice::Dry run: CHANGELOG.md has no section for $VERSION yet."
+          fi
+
+      # CI (fmt, clippy, tests on all platforms) already ran for the commit
+      # when it landed on main; wait for it if the tag came right after the
+      # merge, and refuse to release a commit whose CI failed.
+      - name: CI passed for this commit
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push \
+            --json databaseId --jq '.[0].databaseId')
+          if [ -z "$run_id" ]; then
+            echo "::error::No CI run on main for $GITHUB_SHA."
+            exit 1
+          fi
+          gh run watch "$run_id" --exit-status --interval 30 > /dev/null
+          echo "CI run $run_id passed."
+
+  notices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      - name: Collect license notices
+        run: python3 packaging/notices.py licenses
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: licenses
+          path: licenses/
+          if-no-files-found: error
+
+  build:
+    needs: [verify, notices]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+          - platform: macos-universal
+            os: macos-latest
+          - platform: linux-x86_64
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
+
+      # The runner is arm64; the Intel half of the universal app is cross-
+      # compiled.
+      - name: Intel macOS target
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin
+
+      # No cache: a tag can't restore caches saved by pull requests, and
+      # release caches would evict CI's from the 10 GB repository limit.
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          else
+            cargo build --release --locked
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: licenses
+          path: licenses
+
+      - name: Package
+        shell: bash
+        run: packaging/package.sh "${{ matrix.platform }}" "${{ needs.verify.outputs.version }}" licenses
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hive-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hive-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          packaging/release-notes.sh "$VERSION" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --draft --verify-tag \
+            --title "Hive $GITHUB_REF_NAME" \
+            --notes-file notes.md

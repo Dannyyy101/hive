@@ -18,6 +18,9 @@ name = "hive"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT"
+# Ships as an app (GitHub Releases), not on crates.io.
+publish = false
 
 [dependencies]
 futures = "0.3.34"
@@ -34,6 +37,15 @@ unicode-segmentation = "1"
 # usable without slowing down iteration on our own crates.
 [profile.dev.package."*"]
 opt-level = 2
+
+# What `cargo build --release` ships (release.yml). Whole-program
+# optimization keeps GPUI/Typst's large tree small and fast; debug symbols
+# stay out of the archives. Panics still unwind, so crash messages keep
+# working.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Sets the Dock icon at startup (src/dock_icon.rs). Already in the tree
