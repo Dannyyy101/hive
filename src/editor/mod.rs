@@ -978,9 +978,9 @@ mod tests {
         assert_eq!(text(&editor, cx), "first line\n");
         cx.simulate_keystrokes("cmd-backspace");
         assert_eq!(text(&editor, cx), "first line", "at the start: the break");
-        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_keystrokes("secondary-z");
         assert_eq!(text(&editor, cx), "first line\n", "one step per deletion");
-        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_keystrokes("secondary-z");
         assert_eq!(text(&editor, cx), "first line\nsecond line");
     }
 
