@@ -10,6 +10,8 @@ icons from them:
     hive-tiny.svg   16-24 px: no outlines or honey levels, empty cells dimmed
     hive.ico        all of the above, for Windows (rendered with rsvg-convert)
     hive.png        hive.svg at 512 px, the Dock icon on macOS
+    hive.icns       all of the above incl. Retina sizes, for the macOS app
+                    bundle of release builds (packaging/macos/bundle.sh)
 
 Run from anywhere: python3 assets/logo/generate.py
 """
@@ -128,6 +130,40 @@ def ico(entries, path):
     path.write_bytes(header + directory + data)
 
 
+# icns entry types holding PNG data: (type, pixel size, point size). The
+# point size picks the SVG tuned for how big the icon appears on screen,
+# so 16 pt @2x still uses the tiny variant.
+ICNS_TYPES = [
+    (b"icp4", 16, 16), (b"ic11", 32, 16),
+    (b"icp5", 32, 32), (b"ic12", 64, 32),
+    (b"ic07", 128, 128), (b"ic13", 256, 128),
+    (b"ic08", 256, 256), (b"ic14", 512, 256),
+    (b"ic09", 512, 512), (b"ic10", 1024, 512),
+]  # fmt: skip
+
+
+def icns(entries, path):
+    """Packs (type, png bytes) pairs into an .icns file."""
+    body = b"".join(kind + struct.pack(">I", 8 + len(png)) + png for kind, png in entries)
+    path.write_bytes(b"icns" + struct.pack(">I", 8 + len(body)) + body)
+
+
+def render(size, src):
+    return subprocess.run(
+        ["rsvg-convert", "-w", str(size), "-h", str(size), str(HERE / src)],
+        check=True, capture_output=True,
+    ).stdout  # fmt: skip
+
+
+def source_for(points):
+    """The SVG drawn for an icon shown at `points` on screen."""
+    if points <= 24:
+        return "hive-tiny.svg"
+    if points <= 48:
+        return "hive-small.svg"
+    return "hive.svg"
+
+
 def main():
     files = {
         "hive.svg": svg(LARGE, size=1024, margin=100, fill=0.66, gap=26, stroke=12),
@@ -139,17 +175,12 @@ def main():
 
     if shutil.which("rsvg-convert") is None:
         sys.exit("rsvg-convert not found (brew install librsvg); SVGs written, icons not")
-    sources = {16: "hive-tiny.svg", 20: "hive-tiny.svg", 24: "hive-tiny.svg",
-               32: "hive-small.svg", 40: "hive-small.svg", 48: "hive-small.svg",
-               64: "hive.svg", 128: "hive.svg", 256: "hive.svg"}  # fmt: skip
-    entries = [
-        (size, subprocess.run(
-            ["rsvg-convert", "-w", str(size), "-h", str(size), str(HERE / src)],
-            check=True, capture_output=True,
-        ).stdout)
-        for size, src in sources.items()
-    ]  # fmt: skip
-    ico(entries, HERE / "hive.ico")
+    ico_sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+    ico([(size, render(size, source_for(size))) for size in ico_sizes], HERE / "hive.ico")
+    icns(
+        [(kind, render(pixels, source_for(points))) for kind, pixels, points in ICNS_TYPES],
+        HERE / "hive.icns",
+    )
     subprocess.run(
         ["rsvg-convert", "-w", "512", "-h", "512", "-o", str(HERE / "hive.png"), str(HERE / "hive.svg")],
         check=True,

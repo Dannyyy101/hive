@@ -86,7 +86,7 @@ incremental.
 | `crates/markdown-gpui/` | Markdown → GPUI: parses on a background thread, resolves links and wiki links, draws one scrolling column; source nodes and markers for live editing |
 | `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
-| `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
+| `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock), `hive.icns` (macOS app bundle) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
 | `src/dock_icon.rs` | Sets the Dock icon on macOS at startup              |
 | `build.rs`      | Embeds the icon into the Windows executable        |
 
