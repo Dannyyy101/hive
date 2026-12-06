@@ -90,6 +90,10 @@ struct Frame {
     range: Range<usize>,
     /// Ranges of the content: nested elements and text, in order.
     children: Vec<Child>,
+    /// Where the nodes inside this element start in [`Builder::nodes`].
+    first_node: usize,
+    /// For a quote: how many quotes it is nested in.
+    depth: usize,
 }
 
 #[derive(Clone)]
@@ -111,11 +115,20 @@ impl Builder<'_> {
     fn event(&mut self, event: Event, range: Range<usize>) {
         match event {
             Event::Start(tag) => match kind_of(&tag) {
-                Some(kind) => self.open.push(Frame {
-                    kind,
-                    range,
-                    children: Vec::new(),
-                }),
+                Some(kind) => {
+                    let depth = self
+                        .open
+                        .iter()
+                        .filter(|f| f.kind == NodeKind::Quote)
+                        .count();
+                    self.open.push(Frame {
+                        kind,
+                        range,
+                        children: Vec::new(),
+                        first_node: self.nodes.len(),
+                        depth,
+                    });
+                }
                 // Lists and table rows and cells are no nodes of their own:
                 // what they contain counts as content of the element around
                 // them. Lists are block content of their item, though.
@@ -178,7 +191,7 @@ impl Builder<'_> {
         };
         let open_range = trim_end(self.text, frame.range.start..own_end);
         if frame.kind == NodeKind::Quote {
-            self.split_quote(frame, markers);
+            self.close_quote(frame);
             return;
         }
         self.nodes.push(Node {
@@ -187,6 +200,25 @@ impl Builder<'_> {
             open_range,
             markers,
         });
+    }
+
+    /// A quote's markers are the `>` prefixes of all its lines. From the
+    /// second line on they lie inside its paragraphs, lists or nested
+    /// blocks, which would otherwise hide them or leave them to no node;
+    /// they are taken out of those and given to the quote.
+    fn close_quote(&mut self, frame: Frame) {
+        let prefixes = quote_prefixes(self.text, &frame.range, frame.depth);
+        for node in &mut self.nodes[frame.first_node..] {
+            node.markers = without(self.text, std::mem::take(&mut node.markers), &prefixes);
+        }
+        let markers = prefixes
+            .into_iter()
+            .map(|range| Marker {
+                shown_as: shown_as(self.text, &range, &NodeKind::Quote, false),
+                range,
+            })
+            .collect();
+        self.split_quote(frame, markers);
     }
 
     /// Gives each block inside a quote a node with the `> ` markers on its
@@ -392,6 +424,65 @@ fn shown_as(text: &str, marker: &Range<usize>, kind: &NodeKind, is_first: bool) 
     }
 }
 
+/// The `>` prefixes (each with one space after it, if there is one) of a
+/// quote at `range` nested in `depth` other quotes: on its first line the
+/// one it starts with, on the others the one after `depth` outer
+/// prefixes. Lazy continuation lines have none.
+fn quote_prefixes(text: &str, range: &Range<usize>, depth: usize) -> Vec<Range<usize>> {
+    let mut prefixes = Vec::new();
+    let mut line = range.start;
+    while line < range.end {
+        let end = line_end(text, line);
+        let prefix = if line == range.start {
+            quote_prefix(text, line, end)
+        } else {
+            (0..depth)
+                .try_fold(line, |at, _| Some(quote_prefix(text, at, end)?.end))
+                .and_then(|at| quote_prefix(text, at, end))
+        };
+        prefixes.extend(prefix);
+        line = end + 1;
+    }
+    prefixes
+}
+
+/// The `>` at `at` (after spaces or tabs) and one space after it, within
+/// the line ending at `end`.
+fn quote_prefix(text: &str, at: usize, end: usize) -> Option<Range<usize>> {
+    let rest = &text[at..end];
+    let start = at + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
+    if !text[start..end].starts_with('>') {
+        return None;
+    }
+    let space = usize::from(text[start + 1..end].starts_with(' '));
+    Some(start..start + 1 + space)
+}
+
+/// `markers` with the parts inside `cuts` taken out; what's left keeps
+/// its marker's `shown_as`, unless it's only whitespace.
+fn without(text: &str, markers: Vec<Marker>, cuts: &[Range<usize>]) -> Vec<Marker> {
+    let mut left = Vec::new();
+    for marker in markers {
+        let mut pieces = vec![marker.range.clone()];
+        for cut in cuts {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|piece| {
+                    let before = piece.start..cut.start.clamp(piece.start, piece.end);
+                    let after = cut.end.clamp(piece.start, piece.end)..piece.end;
+                    [before, after]
+                })
+                .filter(|piece| !text[piece.clone()].trim().is_empty())
+                .collect();
+        }
+        left.extend(pieces.into_iter().map(|range| Marker {
+            range,
+            shown_as: marker.shown_as.clone(),
+        }));
+    }
+    left
+}
+
 fn line_start(text: &str, offset: usize) -> usize {
     text[..offset].rfind('\n').map_or(0, |ix| ix + 1)
 }
@@ -562,15 +653,13 @@ mod tests {
             [
                 // The whole quote keeps the lone `>`, which stays visible.
                 ("> one\n> more\n>\n> two", vec![(">", None)]),
-                ("> one\n> more", vec![("> ", bar)]),
+                ("> one\n> more", vec![("> ", bar), ("> ", bar)]),
                 ("> two", vec![("> ", bar)]),
             ]
         );
-        // The continuation line's `> ` lies inside the paragraph.
-        assert_eq!(
-            node(text, NodeKind::Paragraph),
-            ("one\n> more", vec![("> ", HIDDEN)])
-        );
+        // The continuation line's `> ` lies inside the paragraph but
+        // belongs to the quote.
+        assert_eq!(node(text, NodeKind::Paragraph), ("one\n> more", vec![]));
     }
 
     #[test]

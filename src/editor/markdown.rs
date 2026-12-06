@@ -98,6 +98,18 @@ mod tests {
     }
 
     #[test]
+    fn every_line_of_a_quote_has_its_bar() {
+        assert_eq!(shown("> one\n> two"), ["│ one", "│ two"]);
+        assert_eq!(shown("> - a\n> - b"), ["│ • a", "│ • b"]);
+        assert_eq!(shown("> > a\n> > b"), ["│ │ a", "│ │ b"]);
+        assert_eq!(
+            shown("> lazy\ncontinuation"),
+            ["│ lazy", "continuation"],
+            "a lazy line has no `>` to show as a bar"
+        );
+    }
+
+    #[test]
     fn the_node_under_the_cursor_shows_its_source() {
         let text = "Some **bold** text";
         let decorations = Markdown.decorate(text);
