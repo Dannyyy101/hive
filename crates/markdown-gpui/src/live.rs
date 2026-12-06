@@ -30,6 +30,10 @@ pub struct Node {
     pub open_range: Range<usize>,
     /// Syntax inside `range`, in order and never spanning a line break.
     pub markers: Vec<Marker>,
+    /// A top-level table, code block or paragraph with an image: an editor
+    /// can show it drawn, as a widget in place of its lines, while it is
+    /// closed.
+    pub widget: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,6 +159,7 @@ impl Builder<'_> {
                 open_range: trim_end(self.text, range.clone()),
                 markers: markers(self.text, &range, &[], &NodeKind::Rule),
                 range,
+                widget: false,
             }),
             // Text, breaks, inline HTML, task list markers: content.
             _ => self.child(range, false),
@@ -180,6 +185,16 @@ impl Builder<'_> {
         self.child(frame.range.clone(), block);
         let content: Vec<Range<usize>> = frame.children.iter().map(|c| c.range.clone()).collect();
         let markers = markers(self.text, &frame.range, &content, &frame.kind);
+        // Only at the top level: a widget replaces whole lines, which a
+        // nested block shares with its list's or quote's markers.
+        let widget = self.open.is_empty()
+            && match frame.kind {
+                NodeKind::CodeBlock | NodeKind::Table => true,
+                NodeKind::Paragraph => self.nodes[frame.first_node..]
+                    .iter()
+                    .any(|node| node.kind == NodeKind::Image),
+                _ => false,
+            };
         // A list item opens only on its own lines, not on a nested list's.
         let own_end = match frame.kind {
             NodeKind::ListItem => frame
@@ -199,6 +214,7 @@ impl Builder<'_> {
             range: frame.range,
             open_range,
             markers,
+            widget,
         });
     }
 
@@ -251,6 +267,7 @@ impl Builder<'_> {
                     open_range: trim_end(self.text, span.clone()),
                     range: span,
                     markers,
+                    widget: false,
                 });
             }
         }
@@ -259,6 +276,7 @@ impl Builder<'_> {
             open_range: trim_end(self.text, frame.range.clone()),
             range: frame.range,
             markers: rest,
+            widget: false,
         });
     }
 
@@ -279,6 +297,7 @@ impl Builder<'_> {
                 hidden(range.end - closing..range.end),
             ],
             range,
+            widget: false,
         });
     }
 }
@@ -626,6 +645,40 @@ mod tests {
             vec![("- ", Some("• "))],
             "the checkbox is content"
         );
+    }
+
+    /// The source of the nodes shown as widgets.
+    fn widgets(text: &str) -> Vec<&str> {
+        let mut nodes = parse(text);
+        nodes.sort_by_key(|node| node.range.start);
+        nodes
+            .into_iter()
+            .filter(|node| node.widget)
+            .map(|node| &text[node.open_range])
+            .collect()
+    }
+
+    #[test]
+    fn top_level_tables_code_and_images_are_widgets() {
+        let text = "a\n\n```\ncode\n```\n\n| a |\n|---|\n| 1 |\n\n![x](a.png)\n\n\
+            text ![y](b.png) more\n\n    indented\n";
+        assert_eq!(
+            widgets(text),
+            [
+                "```\ncode\n```",
+                "| a |\n|---|\n| 1 |",
+                "![x](a.png)",
+                "text ![y](b.png) more",
+                "indented"
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_blocks_are_no_widgets() {
+        assert!(widgets("- ```\n  code\n  ```\n").is_empty());
+        assert!(widgets("> ![x](a.png)\n").is_empty());
+        assert!(widgets("# ![x](a.png)\n").is_empty(), "a heading isn't one");
     }
 
     #[test]

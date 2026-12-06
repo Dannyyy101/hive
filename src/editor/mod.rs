@@ -9,6 +9,8 @@
 //!
 //! Markdown files are edited live: a [decorator](decoration) shows them
 //! rendered, with the syntax of the element under the cursor visible.
+//! Tables, code blocks and images are drawn as widgets by the app's
+//! [`RenderWidget`] until the cursor enters them.
 
 mod decoration;
 mod display_map;
@@ -25,7 +27,7 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 
-pub use self::decoration::{Link, LinkKind};
+pub use self::decoration::{Link, LinkKind, RenderWidget};
 use self::{
     decoration::{Decorations, Decorator},
     element::EditorElement,
@@ -197,6 +199,7 @@ pub struct Editor {
     decorated: Option<(u64, u64, Option<DecoratorKind>)>,
     /// Bumped whenever the decorations are made anew.
     decorations_version: u64,
+    render_widget: RenderWidget,
     find_bar: Entity<FindBar>,
     find: FindState,
     _subscriptions: Vec<Subscription>,
@@ -276,7 +279,8 @@ impl Focusable for Editor {
 }
 
 impl Editor {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Widgets (tables, code blocks, images) are drawn by `render_widget`.
+    pub fn new(render_widget: RenderWidget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let find_bar = cx.new(FindBar::new);
         let subscription = cx.subscribe_in(&find_bar, window, Self::on_find_event);
         Self {
@@ -292,6 +296,7 @@ impl Editor {
             decorations: Rc::default(),
             decorated: None,
             decorations_version: 0,
+            render_widget,
             find_bar,
             find: FindState::default(),
             _subscriptions: vec![subscription],
@@ -990,7 +995,7 @@ mod tests {
         });
         let text = text.to_string();
         let (editor, cx) = cx.add_window_view(move |window, cx| {
-            let mut editor = Editor::new(window, cx);
+            let mut editor = Editor::new(test_widget(), window, cx);
             let document = Document {
                 buffer: Buffer::from_file(&text),
                 path,
@@ -1002,6 +1007,17 @@ mod tests {
         });
         cx.run_until_parked();
         (editor, cx)
+    }
+
+    /// Height of each source line in a [`test_widget`].
+    const WIDGET_LINE: f32 = 10.;
+
+    /// Draws a widget as a box [`WIDGET_LINE`] high per source line.
+    fn test_widget() -> RenderWidget {
+        Rc::new(|source, _, _| {
+            let lines = source.lines().count() as f32;
+            div().w_full().h(px(WIDGET_LINE * lines)).into_any_element()
+        })
     }
 
     fn text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
@@ -1253,6 +1269,46 @@ mod tests {
         cx.simulate_keystrokes("right right");
         assert_eq!(cursor(&editor, cx), 3, "at the node's start");
         assert_eq!(shown_line(&editor, 0, cx), "ab *c*");
+    }
+
+    /// A note with a code block on lines 2 to 4 (offsets 7..20).
+    const CODE: &str = "intro\n\n```\ncode\n```\n\nend";
+    const CODE_BLOCK: Range<usize> = 7..20;
+
+    /// Whether display line `ix` is a widget, and its height.
+    fn widget_line(
+        editor: &Entity<Editor>,
+        ix: usize,
+        cx: &mut VisualTestContext,
+    ) -> Option<Pixels> {
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let line = &layout.lines[ix];
+            line.widget.then_some(line.line_height)
+        })
+    }
+
+    #[gpui::test]
+    fn a_closed_block_is_a_widget_until_a_click_opens_it(cx: &mut TestAppContext) {
+        let (editor, cx) = file_with(Some("note.md"), CODE, cx);
+        move_cursor(&editor, CODE.len(), cx);
+        cx.run_until_parked();
+        assert_eq!(
+            widget_line(&editor, 2, cx),
+            Some(px(WIDGET_LINE * 3.)),
+            "measured"
+        );
+        assert_eq!(shown_line(&editor, 3, cx), "", "the line after it");
+
+        let on_widget = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let line = &layout.lines[2];
+            layout.content_to_window(point(px(50.), line.top + line.height() / 2.))
+        });
+        cx.simulate_click(on_widget, gpui::Modifiers::none());
+        assert_eq!(cursor(&editor, cx), CODE_BLOCK.start, "at its start");
+        assert_eq!(widget_line(&editor, 2, cx), None);
+        assert_eq!(shown_line(&editor, 2, cx), "```", "its source");
     }
 
     #[gpui::test]

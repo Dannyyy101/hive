@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use gpui::{
@@ -19,7 +20,7 @@ use markdown_gpui::{Preview as MarkdownPreview, PreviewEvent};
 use typst_gpui::Preview;
 
 use crate::{
-    editor::{Editor, EditorEvent, Link, LinkKind},
+    editor::{Editor, EditorEvent, Link, LinkKind, RenderWidget},
     module::{self, BackToComb, Detail, Icon, Module},
     project::{DiskChange, Document, FileError, Project, RelPath, SaveMode},
     theme, ui_text,
@@ -74,9 +75,19 @@ impl EventEmitter<NotesEvent> for Notes {}
 
 impl Notes {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| Editor::new(window, cx));
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
         let markdown = cx.new(|_| MarkdownPreview::new(root.clone(), theme::markdown_colors()));
+        // Widgets are drawn like the preview draws their blocks, with links
+        // and images resolved the same way.
+        let render_widget: RenderWidget = {
+            let markdown = markdown.downgrade();
+            Rc::new(move |source, window, cx| {
+                markdown
+                    .update(cx, |preview, cx| preview.render_block(source, window, cx))
+                    .unwrap_or_else(|_| div().into_any_element())
+            })
+        };
+        let editor = cx.new(|cx| Editor::new(render_widget, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Close => window.dispatch_action(Box::new(BackToComb), cx),

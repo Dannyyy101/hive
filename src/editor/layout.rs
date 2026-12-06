@@ -38,11 +38,14 @@ pub(super) struct TextLayout {
 pub(super) struct Line {
     /// Distance from the top of the content.
     pub top: Pixels,
-    /// Height of each of the line's rows.
+    /// Height of each of the line's rows; for a widget, its height.
     pub line_height: Pixels,
+    /// Empty for a widget.
     pub shaped: WrappedLine,
     /// Drawn as a horizontal rule across the text area.
     pub rule: bool,
+    /// A widget is drawn instead of text, in a single row.
+    pub widget: bool,
 }
 
 impl Line {
@@ -52,6 +55,12 @@ impl Line {
 
     pub fn height(&self) -> Pixels {
         self.line_height * self.rows() as f32
+    }
+
+    /// Whether any of the line is shown between `top` and `bottom`, in
+    /// content coordinates.
+    pub fn is_within(&self, top: Pixels, bottom: Pixels) -> bool {
+        self.top < bottom && self.top + self.height() > top
     }
 
     /// Where `column` is shown, relative to the line's top-left. A column
@@ -305,10 +314,15 @@ fn scale(heading: Option<u8>) -> f32 {
 #[derive(Default)]
 pub(super) struct ShapeCache {
     key: Option<ShapeKey>,
+    /// A widget's height changed since the lines were laid out.
+    stale: bool,
     map: Rc<DisplayMap>,
     lines: Rc<Vec<Line>>,
     /// Shaped lines for the current [`ShapeStyle`], by [`text_hash`].
     by_text: HashMap<u64, Shaped>,
+    /// Measured widget heights for the current [`ShapeStyle`], by their
+    /// source. Widgets that weren't measured yet are one row high.
+    widget_heights: HashMap<String, Pixels>,
 }
 
 impl ShapeCache {
@@ -320,22 +334,49 @@ impl ShapeCache {
         decorations: &Decorations,
         window: &mut Window,
     ) -> (Rc<DisplayMap>, Rc<Vec<Line>>) {
-        if self.key.as_ref() == Some(&key) {
+        if !self.stale && self.key.as_ref() == Some(&key) {
             return (self.map.clone(), self.lines.clone());
         }
         let same_style = self.key.as_ref().is_some_and(|old| old.style == key.style);
-        // Only lines still present survive into the new map.
-        let mut previous = if same_style {
-            std::mem::take(&mut self.by_text)
+        // Only lines and widgets still present survive into the new map.
+        let (mut previous, mut previous_heights) = if same_style {
+            (
+                std::mem::take(&mut self.by_text),
+                std::mem::take(&mut self.widget_heights),
+            )
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
         let mut by_text = HashMap::with_capacity(previous.len());
+        let mut widget_heights = HashMap::with_capacity(previous_heights.len());
 
         let map = DisplayMap::decorated(text, key.marked.clone(), decorations, &key.open);
         let mut lines = Vec::with_capacity(map.lines().len());
         let mut top = px(0.);
         for display in map.lines() {
+            if display.widget {
+                let source = &text[display.source.clone()];
+                let height = match previous_heights.remove_entry(source) {
+                    Some((source, height)) => {
+                        widget_heights.insert(source, height);
+                        height
+                    }
+                    None => widget_heights
+                        .get(source)
+                        .copied()
+                        .unwrap_or(key.line_height),
+                };
+                let line = Line {
+                    top,
+                    line_height: height,
+                    shaped: WrappedLine::default(),
+                    rule: false,
+                    widget: true,
+                };
+                top += line.height();
+                lines.push(line);
+                continue;
+            }
             let (text, runs, heading) = (&display.text, &display.runs, display.heading);
             let hash = text_hash(text, runs, heading);
             let is_hit = |shaped: &Shaped| {
@@ -365,16 +406,37 @@ impl ShapeCache {
                 line_height: key.line_height * scale(heading),
                 shaped,
                 rule: display.rule,
+                widget: false,
             };
             top += line.height();
             lines.push(line);
         }
 
         self.key = Some(key);
+        self.stale = false;
         self.by_text = by_text;
+        self.widget_heights = widget_heights;
         self.map = Rc::new(map);
         self.lines = Rc::new(lines);
         (self.map.clone(), self.lines.clone())
+    }
+}
+
+impl ShapeCache {
+    /// The measured height of the widget showing `source`, if any.
+    pub fn widget_height(&self, source: &str) -> Option<Pixels> {
+        self.widget_heights.get(source).copied()
+    }
+
+    /// Records the height of the widget showing `source`; returns whether
+    /// it changed, so the lines have to be laid out again.
+    pub fn set_widget_height(&mut self, source: &str, height: Pixels) -> bool {
+        if self.widget_height(source) == Some(height) {
+            return false;
+        }
+        self.widget_heights.insert(source.to_string(), height);
+        self.stale = true;
+        true
     }
 }
 

@@ -6,8 +6,19 @@
 //! touches its range, endpoints included; then its markers show as dimmed
 //! source. Moving the cursor only changes which nodes are open; nothing is
 //! parsed again.
+//!
+//! A closed node can also be shown as a widget instead of its lines (a
+//! table, a code block, an image), drawn by a [`RenderWidget`].
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
+
+use gpui::{AnyElement, App, Window};
+
+/// Draws the source of a closed widget node (a table, a code block, a
+/// paragraph with images) as the element shown in place of its lines.
+/// Called every frame for the widgets on screen; the element's height is
+/// measured with the editor's width.
+pub type RenderWidget = Rc<dyn Fn(&str, &mut Window, &mut App) -> AnyElement>;
 
 /// Turns a language's source into decorations. Runs on every edit, so it
 /// must be fast.
@@ -32,6 +43,9 @@ pub struct DecoratedNode {
     pub markers: Vec<Marker>,
     /// Where the node leads when followed (Cmd/Ctrl+click).
     pub link: Option<Link>,
+    /// While closed, the node's lines are shown as one widget. Its range
+    /// then covers whole lines, and it is never nested in another widget.
+    pub widget: bool,
 }
 
 /// Where a link leads, as written in the source; the app resolves it.
