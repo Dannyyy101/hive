@@ -21,7 +21,7 @@ use std::{
 use typst::{
     World as _,
     layout::{FrameItem, Point},
-    syntax::{Source, Span, SyntaxKind},
+    syntax::{LinkedNode, Span, SyntaxKind},
 };
 use typst_layout::PagedDocument;
 
@@ -93,8 +93,12 @@ impl BlockMap {
             .unwrap_or_default();
         let nodes = live::analyze(&text).nodes;
 
+        let mut origins = HashMap::new();
+        if let Some(source) = &source {
+            index(&LinkedNode::new(source.root()), &mut origins);
+        }
         let mut walk = Walk {
-            source: source.as_ref(),
+            origins,
             nodes: &nodes,
             last: None,
             page: 0,
@@ -118,9 +122,7 @@ impl BlockMap {
         let Walk {
             mut found, strays, ..
         } = walk;
-        for stray in strays {
-            add_to_nearest(&mut found, stray);
-        }
+        add_strays(&mut found, strays);
 
         let mut blocks = in_order(&nodes, found);
         cut(&mut blocks);
@@ -161,6 +163,26 @@ impl BlockMap {
             by_source,
             by_head,
         }
+    }
+
+    /// `text` compiled inline `width` pt wide, with only the fonts bundled
+    /// with Typst, and cut into blocks. Panics if it doesn't compile.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn compile(text: &str, width: f64) -> Arc<Self> {
+        let mut fonts = typst_kit::fonts::FontStore::new();
+        fonts.extend(typst_kit::fonts::embedded());
+        let mut world = PreviewWorld::new(".".into(), Arc::new(fonts));
+        world.set_inline(Some(crate::world::Inline {
+            width,
+            foreground: 0xffffff,
+        }));
+        world
+            .set_main("main.typ", text.into())
+            .expect("a valid path");
+        let outcome = crate::compile::compile(&world);
+        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+        let compiled = outcome.compiled.expect("compiles");
+        compiled.blocks.expect("compiled inline")
     }
 
     /// The main file's text the document was compiled from.
@@ -297,16 +319,25 @@ struct Found {
     glyphs: Vec<GlyphSource>,
 }
 
+/// The syntax node of the main file an item came from.
+#[derive(Clone)]
+struct Origin {
+    range: Range<usize>,
+    /// Text, where a glyph's offset counts characters into it.
+    is_text: bool,
+}
+
 /// The items of no block: page, top, bottom.
 type Stray = (usize, f32, f32);
 
 /// Walks the frames of a page, finding the node each item comes from.
 struct Walk<'a> {
-    source: Option<&'a Source>,
+    /// The syntax nodes of the main file, by span.
+    origins: HashMap<Span, Origin>,
     nodes: &'a [live::Node],
     /// The last span looked up and where it led: consecutive glyphs mostly
     /// share one.
-    last: Option<(Span, Option<(Range<usize>, bool)>)>,
+    last: Option<(Span, Option<Origin>)>,
     page: usize,
     /// By node.
     found: Vec<Found>,
@@ -340,7 +371,7 @@ impl Walk<'_> {
                 let rect = transformed(bbox.min, bbox.max, ts);
                 let source = self
                     .lookup(*span)
-                    .map(|(range, _)| range.start..range.start);
+                    .map(|origin| origin.range.start..origin.range.start);
                 self.leaf(rect, source, false);
                 Some((rect.y0, rect.y1))
             }
@@ -348,7 +379,7 @@ impl Walk<'_> {
                 let rect = transformed(Point::zero(), size.to_point(), ts);
                 let source = self
                     .lookup(*span)
-                    .map(|(range, _)| range.start..range.start);
+                    .map(|origin| origin.range.start..origin.range.start);
                 self.leaf(rect, source, false);
                 Some((rect.y0, rect.y1))
             }
@@ -388,7 +419,7 @@ impl Walk<'_> {
     /// The source a glyph shows: in text, the characters it stands for;
     /// elsewhere the start of the syntax that made it.
     fn glyph_source(&mut self, (span, offset): (Span, u16), len: usize) -> Option<Range<usize>> {
-        let (range, is_text) = self.lookup(span)?;
+        let Origin { range, is_text } = self.lookup(span)?;
         if !is_text {
             return Some(range.start..range.start);
         }
@@ -396,24 +427,31 @@ impl Walk<'_> {
         Some(start..(start + len).min(range.end))
     }
 
-    /// The range of the main file's syntax node at `span`, and whether it
-    /// is text.
-    fn lookup(&mut self, span: Span) -> Option<(Range<usize>, bool)> {
+    /// Where in the main file `span` points.
+    fn lookup(&mut self, span: Span) -> Option<Origin> {
         if let Some((last, found)) = &self.last
             && *last == span
         {
             return found.clone();
         }
-        let found = self
-            .source
-            .filter(|source| span.id() == Some(source.id()))
-            .and_then(|source| source.find(span))
-            .map(|node| {
-                let is_text = matches!(node.kind(), SyntaxKind::Text | SyntaxKind::MathText);
-                (node.range(), is_text)
-            });
+        let found = self.origins.get(&span).cloned();
         self.last = Some((span, found.clone()));
         found
+    }
+}
+
+/// Adds `node` and the nodes in it to `origins`. Looking spans up in the
+/// tree instead goes through all the top-level nodes before the one found.
+fn index(node: &LinkedNode, origins: &mut HashMap<Span, Origin>) {
+    origins.insert(
+        node.span(),
+        Origin {
+            range: node.range(),
+            is_text: matches!(node.kind(), SyntaxKind::Text | SyntaxKind::MathText),
+        },
+    );
+    for child in node.children() {
+        index(&child, origins);
     }
 }
 
@@ -436,16 +474,39 @@ fn transformed(min: Point, max: Point, ts: Affine) -> Rect {
     ])
 }
 
-/// Adds a stray item to the node laid out closest to it on its page.
-fn add_to_nearest(found: &mut [Found], (page, top, bottom): Stray) {
-    let distance = |(t, b): (f32, f32)| (t - bottom).max(top - b).max(0.);
-    let nearest = found
-        .iter_mut()
-        .filter_map(|found| found.extents.get_mut(&page))
-        .min_by(|a, b| distance(**a).total_cmp(&distance(**b)));
-    if let Some(extent) = nearest {
-        extent.0 = extent.0.min(top);
-        extent.1 = extent.1.max(bottom);
+/// Adds each stray item to the node laid out closest to it on its page:
+/// of the nodes starting just above or below it, which in a layout in
+/// source order are the ones around it.
+fn add_strays(found: &mut [Found], strays: Vec<Stray>) {
+    // (top, node) by page, sorted by top.
+    let mut starts: BTreeMap<usize, Vec<(f32, usize)>> = BTreeMap::new();
+    for (node, found) in found.iter().enumerate() {
+        for (&page, &(top, _)) in &found.extents {
+            starts.entry(page).or_default().push((top, node));
+        }
+    }
+    for starts in starts.values_mut() {
+        starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    for (page, top, bottom) in strays {
+        let Some(starts) = starts.get(&page) else {
+            continue;
+        };
+        let ix = starts.partition_point(|(start, _)| *start <= top);
+        let around = &starts[ix.saturating_sub(2)..(ix + 2).min(starts.len())];
+        let distance = |&(_, node): &&(f32, usize)| {
+            let (t, b) = found[*node].extents[&page];
+            (t - bottom).max(top - b).max(0.)
+        };
+        let nearest = around
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        if let Some(&(_, node)) = nearest
+            && let Some(extent) = found[node].extents.get_mut(&page)
+        {
+            extent.0 = extent.0.min(top);
+            extent.1 = extent.1.max(bottom);
+        }
     }
 }
 
@@ -535,27 +596,10 @@ fn cut(blocks: &mut [Block]) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use typst_kit::fonts::{self, FontStore};
-
     use super::*;
-    use crate::{compile, world::Inline};
 
-    /// `source` compiled inline, `width` pt wide, with only the bundled
-    /// fonts.
-    fn block_map(source: &str, width: f64) -> BlockMap {
-        let mut store = FontStore::new();
-        store.extend(fonts::embedded());
-        let mut world = PreviewWorld::new(PathBuf::from("."), Arc::new(store));
-        world.set_inline(Some(Inline {
-            width,
-            foreground: 0xffffff,
-        }));
-        world.set_main("main.typ", source.into()).unwrap();
-        let outcome = compile::compile(&world);
-        assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
-        outcome.compiled.expect("compiles").blocks.expect("inline")
+    fn block_map(text: &str, width: f64) -> Arc<BlockMap> {
+        BlockMap::compile(text, width)
     }
 
     /// The source of each block.

@@ -137,20 +137,32 @@ pub(crate) struct Painter<'a> {
 /// painters in `text`, `shape` and `raster`, with the raster fallback.
 pub(crate) fn paint_frame(frame: &Frame, ts: Affine, painter: &mut Painter) {
     for (pos, item) in frame.items() {
-        let item_ts = ts.pre_translate(*pos);
-        let painted = match item {
-            FrameItem::Group(group) => {
-                paint_group(item, group, item_ts, painter);
-                continue;
-            }
-            FrameItem::Text(text) => text::paint_text(text, item_ts, painter),
-            FrameItem::Shape(shape, _) => shape::paint_shape(shape, item_ts, painter),
-            FrameItem::Image(image, size, _) => raster::paint_image(image, *size, item_ts, painter),
-            FrameItem::Link(..) | FrameItem::Tag(_) => continue,
-        };
-        if painted.is_err() {
-            raster::paint_fallback(item, item_ts, painter);
+        paint_item(item, ts.pre_translate(*pos), painter);
+    }
+}
+
+/// Like [`paint_frame`], but only the items at `indices`: those of a page
+/// that reach into the strip shown.
+pub(crate) fn paint_items(frame: &Frame, indices: &[usize], ts: Affine, painter: &mut Painter) {
+    let items = frame.items().as_slice();
+    for (pos, item) in indices.iter().filter_map(|&ix| items.get(ix)) {
+        paint_item(item, ts.pre_translate(*pos), painter);
+    }
+}
+
+fn paint_item(item: &FrameItem, ts: Affine, painter: &mut Painter) {
+    let painted = match item {
+        FrameItem::Group(group) => {
+            paint_group(item, group, ts, painter);
+            return;
         }
+        FrameItem::Text(text) => text::paint_text(text, ts, painter),
+        FrameItem::Shape(shape, _) => shape::paint_shape(shape, ts, painter),
+        FrameItem::Image(image, size, _) => raster::paint_image(image, *size, ts, painter),
+        FrameItem::Link(..) | FrameItem::Tag(_) => return,
+    };
+    if painted.is_err() {
+        raster::paint_fallback(item, ts, painter);
     }
 }
 

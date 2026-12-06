@@ -90,9 +90,18 @@ code block, or moving into it with the arrow keys, opens it. Task
 checkboxes tick and untick with a click. `Ctrl+Click` (`Cmd+Click` on
 macOS) on a link follows it like a click in the preview.
 
+`.typ` files can be edited live too: the document is compiled to the
+width of the editor, and every block (a paragraph, a heading, a list
+item, an equation, a figure) is shown as its slice of the real document,
+with numbering, references and show rules intact. The block under the
+cursor shows its source; rules and bindings without output of their own
+(`#set`, `#let`, comments) stay as dimmed source. Where blocks aren't laid
+out in the order of the source (columns, floats), they are shown as one.
+
 The palette's *View* commands switch the open file's language between
 *Live*, *Source* (plain text) and *Split* (plain text beside the preview).
-Markdown starts in *Live*, Typst in *Split*; Typst can't be edited live yet.
+Markdown starts in *Live*, Typst in *Split* until its live view has proven
+itself.
 
 First build pulls in the whole GPUI tree and takes a while; later builds are
 incremental.
@@ -107,7 +116,7 @@ incremental.
 | `src/module.rs` | `Module` trait: name, icon, tint, tile kind, summary, full view |
 | `src/notes.rs`  | Notes module: editor and preview, view modes, file operations, changes on disk |
 | `src/placeholder.rs` | Tiles without a module yet: “coming soon” and “+” |
-| `src/editor/`   | Multi-line text editor (wrapping, selection, IME); display map, live Markdown decorations and widgets, Typst highlighting |
+| `src/editor/`   | Multi-line text editor (wrapping, selection, IME); display map, live Markdown decorations and widgets, Typst highlighting and live blocks |
 | `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
 | `src/search.rs` | Plain and regex search, replacements, match navigation |
 | `src/honeycomb.rs` | Axial hex grid of equal tiles: fixed gap, fading decoration, scaling, hit testing |
@@ -118,7 +127,7 @@ incremental.
 | `src/theme.rs`  | Color palette                                      |
 | `src/assets.rs` | Bundled files for GPUI (icons from `assets/icons/`) |
 | `crates/markdown-gpui/` | Markdown → GPUI: parses on a background thread, resolves links and wiki links, draws one scrolling column; source nodes and markers for live editing |
-| `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item); block nodes and highlighting for live editing |
+| `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item); block nodes, highlighting and slices of the document for live editing |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
 | `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock), `hive.icns` (macOS app bundle) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
 | `src/dock_icon.rs` | Sets the Dock icon on macOS at startup              |

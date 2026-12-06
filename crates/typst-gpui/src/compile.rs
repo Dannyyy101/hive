@@ -37,7 +37,7 @@ pub struct Compiled {
     /// Empty when compiled inline: only the preview selects text.
     pub text: TextIndex,
     /// When compiled inline.
-    pub blocks: Option<BlockMap>,
+    pub blocks: Option<Arc<BlockMap>>,
 }
 
 pub struct Outcome {
@@ -59,7 +59,7 @@ pub fn compile(world: &PreviewWorld) -> Outcome {
             Some(match world.inline() {
                 Some(_) => Compiled {
                     text: TextIndex::default(),
-                    blocks: Some(BlockMap::new(world, document.clone())),
+                    blocks: Some(Arc::new(BlockMap::new(world, document.clone()))),
                     document,
                 },
                 None => Compiled {

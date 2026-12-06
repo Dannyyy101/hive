@@ -64,6 +64,8 @@ embed-resource = "3"
 [dev-dependencies]
 # Window, focus and key dispatch in tests (`#[gpui::test]`).
 gpui = { workspace = true, features = ["test-support"] }
+# Typst documents compiled for the live editor in tests.
+typst-gpui = { path = "crates/typst-gpui", features = ["test-support"] }
 # A fresh workspace folder per test, removed afterwards. Already in the
 # tree through other crates.
 tempfile = "3.27.0"
