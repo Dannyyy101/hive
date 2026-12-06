@@ -2,20 +2,28 @@
 //! soft wrapping, cursor and selection (keyboard and mouse), clipboard,
 //! IME composition, vertical scrolling and find and replace.
 //!
-//! Starting point was GPUI's single-line `examples/input.rs`; the layout part
-//! ([`TextLayout`]) is what makes it multi-line.
+//! Starting point was GPUI's single-line `examples/input.rs`. The text
+//! goes through a [display map](display_map) (what is shown for each source
+//! line) into a [layout](layout) (shaped, soft-wrapped lines on screen),
+//! which the [element](element) paints.
 
-use std::{collections::HashMap, ops::Range, rc::Rc};
+mod display_map;
+mod element;
+mod layout;
+
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
-    GlobalElementId, Hsla, InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollWheelEvent, SharedString,
-    Style, Subscription, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
-    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollWheelEvent, Subscription, UTF16Selection, Window, actions, div, point,
+    prelude::*, px, rgb, size,
 };
 
+use self::{
+    element::EditorElement,
+    layout::{ShapeCache, TextLayout},
+};
 use crate::{
     buffer::{AfterReplace, Buffer, Motion},
     find_bar::{self, FindBar, FindBarEvent, Status},
@@ -272,20 +280,27 @@ impl Editor {
         self.change(cx, |buffer| buffer.motion(motion, extend));
     }
 
-    /// One visual row up (`-1.`) or down (`1.`), keeping the goal column.
-    fn move_vertically(&mut self, rows: f32, extend: bool, cx: &mut Context<Self>) {
+    /// One visual row up or down, keeping the goal column. Rows may differ
+    /// in height, so the target is the row just above the cursor's top or
+    /// just below its bottom.
+    fn move_vertically(&mut self, up: bool, extend: bool, cx: &mut Context<Self>) {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
-        let current = layout.position_for_offset(self.buffer().cursor());
+        let cursor = self.buffer().cursor();
+        let current = layout.position_for_offset(cursor);
         let x = self.goal_x.unwrap_or(current.x);
-        let y = current.y + layout.line_height * rows;
+        let y = if up {
+            current.y - px(1.)
+        } else {
+            current.y + layout.row_height_for_offset(cursor) + px(1.)
+        };
         let offset = if y < px(0.) {
             0
         } else if y >= layout.height {
             self.buffer().text().len()
         } else {
-            layout.offset_for_position(point(x, y + layout.line_height / 2.))
+            layout.offset_for_position(point(x, y))
         };
         self.change(cx, |buffer| buffer.move_to(offset, extend));
         self.goal_x = Some(x);
@@ -604,7 +619,7 @@ impl EntityInputHandler for Editor {
         };
         Some(Bounds::new(
             start,
-            size(width.max(px(1.)), layout.line_height),
+            size(width.max(px(1.)), layout.row_height_for_offset(range.start)),
         ))
     }
 
@@ -657,10 +672,10 @@ impl Render for Editor {
             SelectEnd => |this, cx| this.motion(Motion::LineEnd, true, cx),
             DocumentStart => |this, cx| this.motion(Motion::DocumentStart, false, cx),
             DocumentEnd => |this, cx| this.motion(Motion::DocumentEnd, false, cx),
-            Up => |this, cx| this.move_vertically(-1., false, cx),
-            Down => |this, cx| this.move_vertically(1., false, cx),
-            SelectUp => |this, cx| this.move_vertically(-1., true, cx),
-            SelectDown => |this, cx| this.move_vertically(1., true, cx),
+            Up => |this, cx| this.move_vertically(true, false, cx),
+            Down => |this, cx| this.move_vertically(false, false, cx),
+            SelectUp => |this, cx| this.move_vertically(true, true, cx),
+            SelectDown => |this, cx| this.move_vertically(false, true, cx),
             SelectAll => |this, cx| this.change(cx, Buffer::select_all),
             Backspace => |this, cx| this.change(cx, Buffer::backspace),
             Delete => |this, cx| this.change(cx, Buffer::delete),
@@ -707,469 +722,6 @@ impl Render for Editor {
             .flex_col()
             .when(self.find.open, |editor| editor.child(self.find_bar.clone()))
             .child(text_area)
-    }
-}
-
-// --- Layout -------------------------------------------------------------------
-
-/// The shaped text of one frame plus where it sits on screen.
-struct TextLayout {
-    /// The visible text area, in window coordinates.
-    bounds: Bounds<Pixels>,
-    scroll_y: Pixels,
-    line_height: Pixels,
-    /// One entry per `\n`-separated line; never empty.
-    lines: Rc<Vec<Line>>,
-    /// Height of all lines together.
-    height: Pixels,
-}
-
-struct Line {
-    /// Byte offset of the line's first character in the content.
-    start: usize,
-    /// Distance from the top of the content.
-    top: Pixels,
-    shaped: WrappedLine,
-}
-
-impl Line {
-    fn rows(&self) -> usize {
-        self.shaped.wrap_boundaries().len() + 1
-    }
-}
-
-impl TextLayout {
-    /// Top-left of the character at `offset`, in content coordinates.
-    fn position_for_offset(&self, offset: usize) -> Point<Pixels> {
-        let ix = self
-            .lines
-            .partition_point(|line| line.start <= offset)
-            .saturating_sub(1);
-        let Some(line) = self.lines.get(ix) else {
-            return Point::default();
-        };
-        let local = line
-            .shaped
-            .position_for_index(offset - line.start, self.line_height)
-            .unwrap_or_default();
-        point(local.x, line.top + local.y)
-    }
-
-    /// Closest character boundary to `position`, in content coordinates.
-    fn offset_for_position(&self, position: Point<Pixels>) -> usize {
-        let ix = self
-            .lines
-            .partition_point(|line| line.top <= position.y)
-            .saturating_sub(1);
-        let Some(line) = self.lines.get(ix) else {
-            return 0;
-        };
-        let bottom = self.line_height * line.rows() as f32 - px(1.);
-        let local = point(
-            position.x.max(px(0.)),
-            (position.y - line.top).max(px(0.)).min(bottom),
-        );
-        let (Ok(index) | Err(index)) = line
-            .shaped
-            .closest_index_for_position(local, self.line_height);
-        line.start + index
-    }
-
-    fn content_to_window(&self, p: Point<Pixels>) -> Point<Pixels> {
-        point(
-            self.bounds.left() + p.x,
-            self.bounds.top() + p.y - self.scroll_y,
-        )
-    }
-
-    fn window_to_content(&self, p: Point<Pixels>) -> Point<Pixels> {
-        point(
-            p.x - self.bounds.left(),
-            p.y - self.bounds.top() + self.scroll_y,
-        )
-    }
-}
-
-// --- Shaping cache ---------------------------------------------------------------
-
-/// Everything a frame's shaped lines depend on.
-#[derive(Clone, PartialEq)]
-struct ShapeKey {
-    /// Which document the text belongs to; revisions restart per document.
-    document: u64,
-    revision: u64,
-    marked: Option<Range<usize>>,
-    width: Pixels,
-    font_size: Pixels,
-    font: Font,
-    color: Hsla,
-}
-
-/// Shaped lines kept across frames: a frame that only blinks, scrolls or
-/// moves the cursor shapes nothing, and an edit reshapes only the lines
-/// whose text changed.
-#[derive(Default)]
-struct ShapeCache {
-    key: Option<ShapeKey>,
-    lines: Rc<Vec<Line>>,
-    /// Shaped lines by text, for the current width and font. Lines with IME
-    /// marking are not stored; they are shaped every time.
-    by_text: HashMap<String, WrappedLine>,
-}
-
-impl ShapeCache {
-    fn lines(
-        &mut self,
-        key: ShapeKey,
-        text: &str,
-        line_height: Pixels,
-        window: &mut Window,
-    ) -> Rc<Vec<Line>> {
-        if self.key.as_ref() == Some(&key) {
-            return self.lines.clone();
-        }
-        let same_style = self.key.as_ref().is_some_and(|old| {
-            (old.width, old.font_size, &old.font, old.color)
-                == (key.width, key.font_size, &key.font, key.color)
-        });
-        // Only lines still present survive into the new map.
-        let mut previous = if same_style {
-            std::mem::take(&mut self.by_text)
-        } else {
-            HashMap::new()
-        };
-        let mut by_text = HashMap::with_capacity(previous.len());
-
-        let mut lines = Vec::new();
-        let (mut start, mut top) = (0, px(0.));
-        for line_text in text.split('\n') {
-            let range = start..start + line_text.len();
-            let marked = key
-                .marked
-                .clone()
-                .filter(|m| m.start < range.end && m.end > range.start);
-            let shaped = match marked {
-                Some(marked) => shape(
-                    line_text,
-                    &key,
-                    Some(marked_within(&marked, &range)),
-                    window,
-                ),
-                None => {
-                    if let Some(shaped) = by_text.get(line_text) {
-                        WrappedLine::clone(shaped)
-                    } else {
-                        let shaped = previous
-                            .remove(line_text)
-                            .unwrap_or_else(|| shape(line_text, &key, None, window));
-                        by_text.insert(line_text.to_string(), shaped.clone());
-                        shaped
-                    }
-                }
-            };
-            let line = Line { start, top, shaped };
-            top += line_height * line.rows() as f32;
-            lines.push(line);
-            start = range.end + 1;
-        }
-
-        self.key = Some(key);
-        self.by_text = by_text;
-        self.lines = Rc::new(lines);
-        self.lines.clone()
-    }
-}
-
-/// `marked` relative to the line at `line`, clipped to it.
-fn marked_within(marked: &Range<usize>, line: &Range<usize>) -> Range<usize> {
-    let start = marked.start.clamp(line.start, line.end) - line.start;
-    let end = marked.end.clamp(line.start, line.end) - line.start;
-    start..end
-}
-
-/// Shapes one line (no `\n`), soft-wrapped to the key's width; `marked`
-/// is underlined.
-fn shape(
-    text: &str,
-    key: &ShapeKey,
-    marked: Option<Range<usize>>,
-    window: &mut Window,
-) -> WrappedLine {
-    let run = |len: usize, underline: bool| TextRun {
-        len,
-        font: key.font.clone(),
-        color: key.color,
-        background_color: None,
-        underline: underline.then_some(UnderlineStyle {
-            color: Some(key.color),
-            thickness: px(1.),
-            wavy: false,
-        }),
-        strikethrough: None,
-    };
-    let runs = match marked {
-        Some(m) => vec![
-            run(m.start, false),
-            run(m.len(), true),
-            run(text.len() - m.end, false),
-        ],
-        None => vec![run(text.len(), false)],
-    };
-    window
-        .text_system()
-        .shape_text(
-            SharedString::from(text.to_string()),
-            key.font_size,
-            &runs,
-            Some(key.width),
-            None,
-        )
-        .ok()
-        .and_then(|lines| lines.into_iter().next())
-        .unwrap_or_default()
-}
-
-/// Rectangles covering `range`: the first row from its start to the right
-/// edge, full rows in between, the last row from the left edge to its end.
-fn range_quads(layout: &TextLayout, range: &Range<usize>, color: Rgba, quads: &mut Vec<PaintQuad>) {
-    let start = layout.position_for_offset(range.start);
-    let end = layout.position_for_offset(range.end);
-    let width = layout.bounds.size.width;
-    let line_height = layout.line_height;
-    let mut rect = |from: Point<Pixels>, to: Point<Pixels>| {
-        quads.push(fill(
-            Bounds::from_corners(layout.content_to_window(from), layout.content_to_window(to)),
-            color,
-        ));
-    };
-    if start.y == end.y {
-        rect(start, point(end.x, end.y + line_height));
-    } else {
-        rect(start, point(width, start.y + line_height));
-        if end.y > start.y + line_height {
-            rect(point(px(0.), start.y + line_height), point(width, end.y));
-        }
-        rect(point(px(0.), end.y), point(end.x, end.y + line_height));
-    }
-}
-
-// --- Element --------------------------------------------------------------------
-
-struct EditorElement {
-    editor: Entity<Editor>,
-}
-
-struct EditorPrepaint {
-    layout: Rc<TextLayout>,
-    /// Find matches, drawn under the selection.
-    matches: Vec<PaintQuad>,
-    selection: Vec<PaintQuad>,
-    cursor: Option<PaintQuad>,
-}
-
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
-impl Element for EditorElement {
-    type RequestLayoutState = ();
-    type PrepaintState = EditorPrepaint;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = relative(1.).into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let editor = self.editor.read(cx);
-        let buffer = editor.buffer();
-        let selected_range = buffer.selection();
-        let cursor = buffer.cursor();
-        let autoscroll = editor.autoscroll;
-        let mut scroll_y = editor.scroll_y;
-        let searched = (editor.document_generation, buffer.revision());
-
-        let style = window.text_style();
-        let line_height = window.line_height();
-        let key = ShapeKey {
-            document: editor.document_generation,
-            revision: buffer.revision(),
-            marked: buffer.marked(),
-            width: bounds.size.width,
-            font_size: style.font_size.to_pixels(window.rem_size()),
-            font: style.font(),
-            color: style.color,
-        };
-        // Taken out for the duration of shaping, put back with the layout.
-        let mut cache = self
-            .editor
-            .update(cx, |editor, _| std::mem::take(&mut editor.shape_cache));
-        let lines = cache.lines(
-            key,
-            self.editor.read(cx).buffer().text(),
-            line_height,
-            window,
-        );
-        let height = lines
-            .last()
-            .map_or(px(0.), |line| line.top + line_height * line.rows() as f32);
-
-        let mut layout = TextLayout {
-            bounds,
-            scroll_y,
-            line_height,
-            lines,
-            height,
-        };
-
-        let cursor_pos = layout.position_for_offset(cursor);
-        if autoscroll {
-            if cursor_pos.y < scroll_y {
-                scroll_y = cursor_pos.y;
-            } else if cursor_pos.y + line_height > scroll_y + bounds.size.height {
-                scroll_y = cursor_pos.y + line_height - bounds.size.height;
-            }
-        }
-        let max_scroll = (layout.height - bounds.size.height).max(px(0.));
-        scroll_y = scroll_y.max(px(0.)).min(max_scroll);
-        layout.scroll_y = scroll_y;
-
-        // Only the matches on screen; stale ones (text changed without a
-        // new search) are not drawn at all.
-        let mut matches = Vec::new();
-        let find = &self.editor.read(cx).find;
-        if find.open && find.searched == Some(searched) {
-            let visible_start = layout.offset_for_position(point(px(0.), scroll_y));
-            let visible_end =
-                layout.offset_for_position(point(bounds.size.width, scroll_y + bounds.size.height));
-            let first = find.matches.partition_point(|m| m.end <= visible_start);
-            for (ix, range) in find.matches.iter().enumerate().skip(first) {
-                if range.start > visible_end {
-                    break;
-                }
-                let color = if find.active == Some(ix) && *range != selected_range {
-                    theme::MATCH_ACTIVE
-                } else {
-                    theme::MATCH
-                };
-                range_quads(&layout, range, rgba(color), &mut matches);
-            }
-        }
-
-        let mut selection = Vec::new();
-        let mut cursor_quad = None;
-        if selected_range.is_empty() {
-            cursor_quad = Some(fill(
-                Bounds::new(
-                    layout.content_to_window(cursor_pos),
-                    size(px(2.), line_height),
-                ),
-                rgb(theme::ACCENT),
-            ));
-        } else {
-            range_quads(
-                &layout,
-                &selected_range,
-                rgba(theme::SELECTION),
-                &mut selection,
-            );
-        }
-
-        let layout = Rc::new(layout);
-        self.editor.update(cx, |editor, _| {
-            editor.scroll_y = scroll_y;
-            editor.autoscroll = false;
-            editor.layout = Some(layout.clone());
-            editor.shape_cache = cache;
-        });
-
-        EditorPrepaint {
-            layout,
-            matches,
-            selection,
-            cursor: cursor_quad,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let focus_handle = self.editor.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.editor.clone()),
-            cx,
-        );
-
-        let layout = prepaint.layout.clone();
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for quad in prepaint
-                .matches
-                .drain(..)
-                .chain(prepaint.selection.drain(..))
-            {
-                window.paint_quad(quad);
-            }
-
-            for line in layout.lines.iter() {
-                let origin = layout.content_to_window(point(px(0.), line.top));
-                let height = layout.line_height * line.rows() as f32;
-                if origin.y + height < bounds.top() || origin.y > bounds.bottom() {
-                    continue;
-                }
-                line.shaped
-                    .paint(
-                        origin,
-                        layout.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    )
-                    .ok();
-            }
-
-            if focus_handle.is_focused(window)
-                && let Some(cursor) = prepaint.cursor.take()
-            {
-                window.paint_quad(cursor);
-            }
-        });
     }
 }
 
@@ -1226,6 +778,63 @@ mod tests {
         editor.update(cx, |editor, cx| {
             editor.change(cx, |buffer| buffer.move_to(offset, false));
         });
+    }
+
+    fn cursor(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
+        editor.read_with(cx, |editor, _| editor.buffer().cursor())
+    }
+
+    #[gpui::test]
+    fn up_and_down_keep_the_goal_column(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("abcdef\nab\nabcdef", cx);
+        move_cursor(&editor, 5, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&editor, cx), 9, "end of the short line");
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&editor, cx), 15, "back in column 5");
+        cx.simulate_keystrokes("down");
+        assert_eq!(cursor(&editor, cx), 16, "below the last row: the end");
+        cx.simulate_keystrokes("up up");
+        assert_eq!(cursor(&editor, cx), 5);
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&editor, cx), 0, "above the first row: the start");
+        cx.simulate_keystrokes("shift-down");
+        assert_eq!(selection(&editor, cx), 0..9, "still aiming for column 5");
+    }
+
+    #[gpui::test]
+    fn a_click_puts_the_cursor_where_the_text_is_shown(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("first line\nsecond line", cx);
+        let position = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let target = layout.position_for_offset(14);
+            // Slightly inside the character, as a real click would be.
+            layout.content_to_window(point(target.x + px(1.), target.y + px(2.)))
+        });
+        cx.simulate_click(position, gpui::Modifiers::none());
+        assert_eq!(cursor(&editor, cx), 14);
+    }
+
+    #[gpui::test]
+    fn ime_composition_is_shown_and_committed(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("ab", cx);
+        move_cursor(&editor, 1, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "ä", None, window, cx);
+        });
+        cx.run_until_parked();
+        let underlined = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            layout.map.lines()[0]
+                .runs
+                .iter()
+                .map(|run| (run.len, run.style.underline))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(underlined, [(1, false), (2, true), (1, false)]);
+        cx.simulate_input("x");
+        assert_eq!(text(&editor, cx), "axb", "the composition was replaced");
     }
 
     #[gpui::test]
