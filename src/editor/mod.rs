@@ -795,6 +795,17 @@ impl Editor {
             cx.emit(EditorEvent::FollowLink(link.clone()));
             return;
         }
+        // Cmd/Ctrl+click on a widget is the widget's: its links follow
+        // themselves on mouse up, which needs it to stay closed until then.
+        if event.modifiers.secondary()
+            && self.layout(window).is_some_and(|layout| {
+                layout
+                    .widget_at(layout.window_to_content(event.position).y)
+                    .is_some()
+            })
+        {
+            return;
+        }
         self.is_selecting = true;
         self.change(cx, |buffer| buffer.move_to(offset, event.modifiers.shift));
     }
@@ -1435,6 +1446,21 @@ mod tests {
         assert_eq!(cursor(&editor, cx), CODE_BLOCK.start, "at its start");
         assert_eq!(widget_line(&editor, 2, cx), None);
         assert_eq!(shown_line(&editor, 2, cx), "```", "its source");
+    }
+
+    #[gpui::test]
+    fn a_secondary_click_leaves_a_widget_to_its_links(cx: &mut TestAppContext) {
+        let (editor, cx) = file_with(Some("note.md"), CODE, cx);
+        move_cursor(&editor, CODE.len(), cx);
+        cx.run_until_parked();
+        let on_widget = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let line = &layout.lines[2];
+            layout.content_to_window(point(px(50.), line.top + line.height() / 2.))
+        });
+        cx.simulate_click(on_widget, gpui::Modifiers::secondary_key());
+        assert_eq!(cursor(&editor, cx), CODE.len(), "the cursor stayed");
+        assert!(widget_line(&editor, 2, cx).is_some(), "still closed");
     }
 
     /// Every widget of the Markdown preview's sample document, drawn by
