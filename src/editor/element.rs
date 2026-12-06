@@ -89,10 +89,10 @@ impl Element for EditorElement {
         let line_height = window.line_height();
         // The cache is taken out for the duration of shaping and put back
         // with the layout.
-        let (key, decorations, mut cache) = self.editor.update(cx, |editor, _| {
+        let (key, decorations, mut cache, anchor) = self.editor.update(cx, |editor, _| {
             let key = editor.shape_key(style, line_height);
             let cache = std::mem::take(&mut editor.shape_cache);
-            (key, editor.decorations.clone(), cache)
+            (key, editor.decorations.clone(), cache, editor.anchor.take())
         });
         let render = self.editor.read(cx).render_widget.clone();
         let shaped = cache.layout(
@@ -125,9 +125,14 @@ impl Element for EditorElement {
                 &decorations,
                 window,
             );
-            layout = TextLayout::new(bounds, scroll_y, key, shaped);
+            layout = TextLayout::new(bounds, scroll_y, key.clone(), shaped);
         }
 
+        // Nodes above the cursor may have opened or closed: the cursor's
+        // line stays where it was on screen.
+        if let Some(anchor) = anchor.filter(|anchor| anchor.is_for(&key)) {
+            scroll_y = layout.position_for_offset(anchor.offset).y - anchor.y;
+        }
         let cursor_pos = layout.position_for_offset(cursor);
         let cursor_height = layout.row_height_for_offset(cursor);
         if autoscroll {

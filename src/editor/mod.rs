@@ -186,6 +186,8 @@ pub struct Editor {
     scroll_y: Pixels,
     /// Scroll the cursor into view on the next frame.
     autoscroll: bool,
+    /// Where the cursor's line was on screen before it moved.
+    anchor: Option<ScrollAnchor>,
     is_selecting: bool,
     /// Layout from the last frame, for mapping between offsets and positions.
     layout: Option<Rc<TextLayout>>,
@@ -203,6 +205,25 @@ pub struct Editor {
     find_bar: Entity<FindBar>,
     find: FindState,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A source offset and how far below the top of the text area it was
+/// shown, before the selection moved. Moving the selection opens and
+/// closes nodes, and with them the height of the lines above it changes
+/// (a code block becomes a widget); the next frame scrolls so the offset
+/// is shown at the same height again, and the text doesn't jump.
+struct ScrollAnchor {
+    document: u64,
+    revision: u64,
+    offset: usize,
+    y: Pixels,
+}
+
+impl ScrollAnchor {
+    /// Whether the anchor belongs to the text laid out with `key`.
+    fn is_for(&self, key: &ShapeKey) -> bool {
+        (self.document, self.revision) == (key.document, key.revision)
+    }
 }
 
 /// Which [`Decorator`] a document is shown with.
@@ -289,6 +310,7 @@ impl Editor {
             goal_x: None,
             scroll_y: px(0.),
             autoscroll: false,
+            anchor: None,
             is_selecting: false,
             layout: None,
             shape_cache: ShapeCache::default(),
@@ -358,8 +380,26 @@ impl Editor {
     fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         f(&mut self.document.buffer);
         self.goal_x = None;
+        self.anchor = self.anchor_at_cursor();
         self.reveal_cursor(cx);
         self.refresh_matches(cx);
+    }
+
+    /// Where the last frame showed the cursor, if the text is still the
+    /// one laid out then; after an edit the lines move anyway.
+    fn anchor_at_cursor(&self) -> Option<ScrollAnchor> {
+        let layout = self.layout.as_ref()?;
+        let (document, revision) = (self.document_generation, self.buffer().revision());
+        if (layout.key.document, layout.key.revision) != (document, revision) {
+            return None;
+        }
+        let offset = self.buffer().cursor();
+        Some(ScrollAnchor {
+            document,
+            revision,
+            offset,
+            y: layout.position_for_offset(offset).y - layout.scroll_y,
+        })
     }
 
     fn reveal_cursor(&mut self, cx: &mut Context<Self>) {
@@ -1343,6 +1383,40 @@ mod tests {
             "code",
             "on to its next line"
         );
+    }
+
+    #[gpui::test]
+    fn the_clicked_line_stays_put_when_a_block_above_it_closes(cx: &mut TestAppContext) {
+        let code: String = (0..30).map(|i| format!("let x{i} = {i};\n")).collect();
+        let lines: String = (0..60).map(|i| format!("line {i}\n\n")).collect();
+        let text = format!("```\n{code}```\n\n{lines}");
+        let (editor, cx) = file_with(Some("note.md"), &text, cx);
+        move_cursor(&editor, 10, cx);
+        cx.run_until_parked();
+        assert!(
+            widget_line(&editor, 0, cx).is_none(),
+            "the cursor opened it"
+        );
+        editor.update(cx, |editor, cx| {
+            editor.scroll_y = px(900.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // A line a bit below the top of the text area.
+        let target = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            layout.offset_for_position(point(px(1.), layout.scroll_y + px(60.)))
+        });
+        assert!(
+            target > text.find("line").expect("in text"),
+            "below the block"
+        );
+        let before = window_position(&editor, target, cx);
+        cx.simulate_click(before, gpui::Modifiers::none());
+        assert_eq!(cursor(&editor, cx), target);
+        assert!(widget_line(&editor, 0, cx).is_some(), "the block closed");
+        assert_eq!(window_position(&editor, target, cx), before);
     }
 
     #[gpui::test]
