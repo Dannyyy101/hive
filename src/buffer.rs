@@ -5,9 +5,14 @@
 //! the undo history ([`Buffer::undo`], [`Buffer::redo`]). The text never
 //! contains `\r`: line endings are normalized on the way in and restored on
 //! the way out ([`Buffer::file_contents`]).
+//!
+//! Every change to the text is also reported as an [`Edit`]
+//! ([`Buffer::edits_since`]), so views can shift what they derived from an
+//! older text until they catch up.
 
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     ops::Range,
     time::{Duration, Instant},
@@ -105,6 +110,55 @@ struct Change {
     new: String,
 }
 
+/// `old_len` bytes at `start` were replaced by `new_len` bytes. Its
+/// offsets refer to the text as it was right before this edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub start: usize,
+    pub old_len: usize,
+    pub new_len: usize,
+}
+
+impl Edit {
+    /// Where `offset` in the text before this edit is after it. Offsets
+    /// before the edit stay, offsets after it shift by the change in length,
+    /// and offsets inside the replaced range move to the end of the new
+    /// text.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by live editing (#37)"))]
+    pub fn apply(&self, offset: usize) -> usize {
+        let old_end = self.start + self.old_len;
+        if offset <= self.start {
+            offset
+        } else if offset < old_end {
+            self.start + self.new_len
+        } else {
+            offset - self.old_len + self.new_len
+        }
+    }
+}
+
+/// How many edits [`Buffer::edits_since`] can go back.
+const EDIT_LOG_LEN: usize = 1024;
+
+/// The most recent edits, each with the revision it produced.
+#[derive(Debug, Default)]
+struct EditLog {
+    edits: VecDeque<(u64, Edit)>,
+    /// Edits since this revision are all still in `edits`.
+    complete_since: u64,
+}
+
+impl EditLog {
+    fn push(&mut self, revision: u64, edit: Edit) {
+        if self.edits.len() == EDIT_LOG_LEN
+            && let Some((dropped, _)) = self.edits.pop_front()
+        {
+            self.complete_since = dropped;
+        }
+        self.edits.push_back((revision, edit));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectionState {
     range: Range<usize>,
@@ -198,6 +252,7 @@ pub struct Buffer {
     dirty: bool,
     /// Boxed: it is rarely touched and would make every document large.
     history: Box<History>,
+    edits: EditLog,
 }
 
 impl Buffer {
@@ -228,6 +283,18 @@ impl Buffer {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The edits that turned the text at `revision` into the current one,
+    /// in the order they were made; apply them one after another. `None` if
+    /// `revision` is too old to be covered any more (or from the future).
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by live editing (#37)"))]
+    pub fn edits_since(&self, revision: u64) -> Option<Vec<Edit>> {
+        if revision < self.edits.complete_since || revision > self.revision {
+            return None;
+        }
+        let first = self.edits.edits.partition_point(|(r, _)| *r <= revision);
+        Some(self.edits.edits.range(first..).map(|(_, e)| *e).collect())
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -447,8 +514,16 @@ impl Buffer {
     }
 
     /// Replaces `range` in the text without touching selection or history.
+    /// Callers follow up with [`Self::text_changed`], which bumps the
+    /// revision this edit is logged under.
     fn splice(&mut self, range: Range<usize>, new_text: &str) {
+        let edit = Edit {
+            start: range.start,
+            old_len: range.len(),
+            new_len: new_text.len(),
+        };
         self.text.replace_range(range, new_text);
+        self.edits.push(self.revision + 1, edit);
         self.marked = None;
     }
 
@@ -1240,6 +1315,77 @@ mod tests {
         let mut buffer = at("hello", 0);
         buffer.select(1..4);
         assert_eq!((buffer.selection(), buffer.cursor()), (1..4, 4));
+    }
+
+    /// `offset` in the text at `revision`, carried through the edits since.
+    fn carried(buffer: &Buffer, revision: u64, offset: usize) -> usize {
+        let edits = buffer.edits_since(revision).expect("revision is covered");
+        edits.iter().fold(offset, |offset, edit| edit.apply(offset))
+    }
+
+    #[test]
+    fn edits_shift_offsets_after_them() {
+        let edit = Edit {
+            start: 2,
+            old_len: 3,
+            new_len: 1,
+        };
+        assert_eq!(edit.apply(1), 1, "before");
+        assert_eq!(edit.apply(2), 2, "at the start");
+        assert_eq!(edit.apply(3), 3, "inside: to the end of the new text");
+        assert_eq!(edit.apply(5), 3, "at the old end");
+        assert_eq!(edit.apply(9), 7, "after");
+    }
+
+    #[test]
+    fn edits_since_a_revision_carry_offsets_to_the_current_text() {
+        let mut buffer = at("one two three", 3);
+        let start = buffer.revision();
+        // "three" starts at 8.
+        buffer.insert("!!");
+        buffer.select(0..3);
+        buffer.insert("1");
+        assert_eq!(buffer.text(), "1!! two three");
+        assert_eq!(&buffer.text()[carried(&buffer, start, 8)..], "three");
+        assert_eq!(buffer.edits_since(buffer.revision()), Some(vec![]));
+
+        let after_typing = buffer.revision();
+        buffer.replace_ranges(
+            vec![(0..1, "one".into()), (8..13, "3".into())],
+            AfterReplace::KeepSelection,
+        );
+        assert_eq!(buffer.text(), "one!! two 3");
+        assert_eq!(&buffer.text()[carried(&buffer, after_typing, 4)..], "two 3");
+    }
+
+    #[test]
+    fn undo_and_redo_are_reported_as_edits() {
+        let mut buffer = at("abc", 3);
+        buffer.paste("def");
+        let before_undo = buffer.revision();
+        buffer.undo();
+        assert_eq!(
+            buffer.edits_since(before_undo),
+            Some(vec![Edit {
+                start: 3,
+                old_len: 3,
+                new_len: 0
+            }])
+        );
+        buffer.redo();
+        assert_eq!(carried(&buffer, before_undo, 2), 2);
+    }
+
+    #[test]
+    fn edits_too_old_or_from_the_future_are_unknown() {
+        let mut buffer = at("", 0);
+        assert_eq!(buffer.edits_since(1), None, "from the future");
+        for _ in 0..EDIT_LOG_LEN + 1 {
+            buffer.paste("x");
+        }
+        assert_eq!(buffer.edits_since(0), None, "dropped from the log");
+        let recent = buffer.revision() - 10;
+        assert_eq!(buffer.edits_since(recent).map(|e| e.len()), Some(10));
     }
 
     #[test]
