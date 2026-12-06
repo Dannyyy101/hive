@@ -5,7 +5,10 @@
 //! The window around it ([`crate::app::Hive`]) owns the palette and the
 //! notice bar; this module asks for them through [`NotesEvent`].
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Render, SharedString,
@@ -49,8 +52,11 @@ pub struct Notes {
     /// updates on actual edits.
     previewed: Option<(RelPath, u64)>,
     /// The Markdown preview's list of files (for wiki links) may be out of
-    /// date: files changed on disk since it was made.
+    /// date: files came or went since it was made.
     files_stale: bool,
+    /// The files last handed to the Markdown preview; `None` before the
+    /// first listing.
+    known_files: Option<BTreeSet<String>>,
     /// Listing the workspace's files for the Markdown preview.
     listing: Option<Task<()>>,
     /// File whose next save may overwrite changes made outside of Hive:
@@ -99,6 +105,7 @@ impl Notes {
             markdown,
             previewed: None,
             files_stale: true,
+            known_files: None,
             listing: None,
             confirm_overwrite: None,
             watcher: None,
@@ -159,13 +166,21 @@ impl Notes {
         self.files_stale = false;
         let root = self.project.root().to_path_buf();
         self.listing = Some(cx.spawn(async move |this, cx| {
-            let files = cx
-                .background_spawn(async move { workspace::list_files(&root) })
+            let (files, set) = cx
+                .background_spawn(async move {
+                    let files = workspace::list_files(&root);
+                    let set: BTreeSet<String> = files.iter().cloned().collect();
+                    (files, set)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.listing = None;
-                this.markdown
-                    .update(cx, |preview, cx| preview.set_files(files, cx));
+                // Unchanged files would only re-parse the document.
+                if this.known_files.as_ref() != Some(&set) {
+                    this.known_files = Some(set);
+                    this.markdown
+                        .update(cx, |preview, cx| preview.set_files(files, cx));
+                }
             })
             .ok();
         }));
@@ -349,16 +364,21 @@ impl Notes {
     /// Reacts to files changed outside of Hive: the open document reloads
     /// (or warns, if it has unsaved changes), parked clean buffers are
     /// dropped so they're read again, and the preview recompiles because
-    /// an import or image may have changed. Files may have come or gone,
-    /// so wiki links are looked up again.
+    /// an import or image may have changed. If files came or went, wiki
+    /// links are looked up again.
     fn on_disk_changes(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.files_stale = true;
         let open = self.editor.read(cx).document().path.clone();
         let mut others_changed = false;
         let paths: Vec<RelPath> = paths
             .iter()
             .filter_map(|path| self.project.relative(path))
             .collect();
+        if paths.iter().any(|path| self.came_or_went(path)) {
+            self.files_stale = true;
+            if open.as_ref().is_some_and(RelPath::is_markdown) {
+                self.list_files(cx);
+            }
+        }
         for path in paths {
             if open.as_ref() == Some(&path) {
                 self.check_open_document(cx);
@@ -370,9 +390,12 @@ impl Notes {
         if others_changed && open.as_ref().is_some_and(RelPath::is_typst) {
             self.preview.update(cx, |preview, cx| preview.recompile(cx));
         }
-        if open.as_ref().is_some_and(RelPath::is_markdown) {
-            self.list_files(cx);
-        }
+    }
+
+    fn came_or_went(&self, path: &RelPath) -> bool {
+        self.known_files
+            .as_ref()
+            .is_none_or(|known| came_or_went(known, path.as_str(), &self.project.absolute(path)))
     }
 
     fn check_open_document(&mut self, cx: &mut Context<Self>) {
@@ -483,5 +506,46 @@ impl Render for Notes {
                         )
                     }),
             )
+    }
+}
+
+/// Whether a change at `path` (whose location on disk is `full`) may have
+/// added or removed files, given the `known` ones: a file appeared or
+/// vanished, or it is a folder (created, removed, renamed). Edits to
+/// existing files don't change the list.
+fn came_or_went(known: &BTreeSet<String>, path: &str, full: &Path) -> bool {
+    if full.is_dir() {
+        return true;
+    }
+    let folder = format!("{path}/");
+    let was_folder = known
+        .range(folder.clone()..)
+        .next()
+        .is_some_and(|file| file.starts_with(&folder));
+    was_folder || known.contains(path) != full.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn only_added_or_removed_files_change_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("a.md"), "").unwrap();
+        fs::write(root.join("new.md"), "").unwrap();
+        let known: BTreeSet<String> = ["a.md", "gone.md", "old/b.md"].map(String::from).into();
+        let check = |path: &str| came_or_went(&known, path, &root.join(path));
+
+        assert!(!check("a.md"), "edited");
+        assert!(check("new.md"), "created");
+        assert!(check("gone.md"), "removed");
+        assert!(check("dir"), "folder created or renamed to");
+        assert!(check("old"), "folder removed or renamed from");
+        assert!(!check("never.md"), "came and went between listings");
     }
 }

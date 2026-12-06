@@ -41,7 +41,9 @@ GitHub's tables, task lists and strikethrough, plus Obsidian-style wiki
 links (`[[Note]]`, `[[Note|label]]`, `[[#Heading]]`, `![[image.png]]`).
 Images and links resolve against the file's folder. Clicking a link to a
 file opens it in Hive; clicking a wiki link to a note that doesn't exist
-yet creates it.
+yet creates it. Images from the web aren't loaded, so opening a note
+never contacts other hosts; clicking their placeholder opens them in the
+browser.
 
 First build pulls in the whole GPUI tree and takes a while; later builds are
 incremental.
