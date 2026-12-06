@@ -25,8 +25,9 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 
+pub use self::decoration::{Link, LinkKind};
 use self::{
-    decoration::{Decorations, Decorator, Link},
+    decoration::{Decorations, Decorator},
     element::EditorElement,
     layout::{ShapeCache, ShapeKey, ShapeStyle, TextLayout},
     markdown::Markdown,
@@ -1037,7 +1038,7 @@ mod tests {
         cx.update(|_, cx| {
             cx.subscribe(&editor, move |_, event, _| {
                 if let EditorEvent::FollowLink(link) = event {
-                    observed.borrow_mut().push((link.dest.clone(), link.wiki));
+                    observed.borrow_mut().push((link.dest.clone(), link.kind));
                 }
             })
             .detach();
@@ -1045,7 +1046,7 @@ mod tests {
 
         let on_link = window_position(&editor, text.find("note").expect("in text"), cx);
         cx.simulate_click(on_link, gpui::Modifiers::secondary_key());
-        assert_eq!(*followed.borrow(), [("Other".to_string(), true)]);
+        assert_eq!(*followed.borrow(), [("Other".to_string(), LinkKind::Wiki)]);
         assert_eq!(cursor(&editor, cx), 0, "the cursor stayed");
 
         cx.simulate_click(on_link, gpui::Modifiers::none());

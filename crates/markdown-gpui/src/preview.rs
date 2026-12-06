@@ -73,6 +73,11 @@ pub struct Preview {
     reset_to: Option<ListOffset>,
     parsing: Option<Task<()>>,
     indexing: Option<Task<()>>,
+    /// The workspace's files have arrived at least once; before that,
+    /// every wiki link looks like a note that doesn't exist yet.
+    indexed: bool,
+    /// A wiki link to follow once the index is ready.
+    pending_link: Option<crate::live::Link>,
 }
 
 impl EventEmitter<PreviewEvent> for Preview {}
@@ -91,6 +96,8 @@ impl Preview {
             reset_to: None,
             parsing: None,
             indexing: None,
+            indexed: false,
+            pending_link: None,
         }
     }
 
@@ -122,7 +129,11 @@ impl Preview {
             this.update(cx, |this, cx| {
                 this.index = Arc::new(index);
                 this.indexing = None;
+                this.indexed = true;
                 this.parse(cx);
+                if let Some(link) = this.pending_link.take() {
+                    this.follow_link(&link, cx);
+                }
             })
             .ok();
         }));
@@ -169,8 +180,15 @@ impl Preview {
 
     /// Follows `link` as if it was clicked in the preview: resolved
     /// against the current file and the workspace's notes. For links
-    /// clicked elsewhere, e.g. in an editor showing the same text.
+    /// clicked elsewhere, e.g. in an editor showing the same text, where
+    /// links to existing and missing notes look the same: a wiki link
+    /// waits until the index is ready, so it never creates a duplicate of
+    /// a note that just hasn't been indexed yet.
     pub fn follow_link(&mut self, link: &crate::live::Link, cx: &mut Context<Self>) {
+        if link.wiki && (!self.indexed || self.indexing.is_some()) {
+            self.pending_link = Some(link.clone());
+            return;
+        }
         let current = self.source.as_ref().map_or("", |(path, _)| path.as_str());
         let target = if link.wiki {
             links::resolve_wiki(&link.dest, current, &self.index)
@@ -366,6 +384,48 @@ mod tests {
                 PreviewEvent::CreateNote("Missing.md".into()),
                 PreviewEvent::OpenFile("c.md".into()),
             ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_wiki_link_waits_for_the_index(cx: &mut gpui::TestAppContext) {
+        let colors = Colors {
+            background: 0,
+            surface: 0,
+            border: 0,
+            text: 0,
+            muted: 0,
+            link: 0,
+            code: 0,
+        };
+        let preview = cx.new(|_| Preview::new(PathBuf::from("/root"), colors));
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&preview, move |_, event: &PreviewEvent, _| {
+                events.borrow_mut().push(event.clone())
+            })
+            .detach();
+        });
+        preview.update(cx, |preview, cx| {
+            preview.set_source("a.md", "[[Other]]", cx);
+            let link = crate::live::Link {
+                dest: "Other".into(),
+                wiki: true,
+            };
+            preview.follow_link(&link, cx);
+        });
+        assert!(
+            events.borrow().is_empty(),
+            "no note created before the index"
+        );
+        preview.update(cx, |preview, cx| {
+            preview.set_files(vec!["notes/Other.md".into()], cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [PreviewEvent::OpenFile("notes/Other.md".into())]
         );
     }
 

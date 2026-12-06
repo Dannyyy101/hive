@@ -2,7 +2,7 @@
 
 use markdown_gpui::live::{self, NodeKind};
 
-use super::decoration::{DecoratedNode, Decorations, Decorator, Marker, Style};
+use super::decoration::{DecoratedNode, Decorations, Decorator, Link, LinkKind, Marker, Style};
 
 pub struct Markdown;
 
@@ -33,7 +33,14 @@ impl Decorator for Markdown {
                         })
                         .collect(),
                     link: match node.kind {
-                        NodeKind::Link(link) => Some(link),
+                        NodeKind::Link(link) => Some(Link {
+                            dest: link.dest,
+                            kind: if link.wiki {
+                                LinkKind::Wiki
+                            } else {
+                                LinkKind::Url
+                            },
+                        }),
                         _ => None,
                     },
                 }
@@ -122,7 +129,7 @@ mod tests {
     fn links_carry_their_destination() {
         let decorations = Markdown.decorate("see [[Note|it]] here");
         let link = decorations.link_at(12).expect("on the label");
-        assert_eq!((link.dest.as_str(), link.wiki), ("Note", true));
+        assert_eq!((link.dest.as_str(), link.kind), ("Note", LinkKind::Wiki));
     }
 
     #[test]

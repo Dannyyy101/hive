@@ -9,8 +9,6 @@
 
 use std::ops::Range;
 
-pub use markdown_gpui::live::Link;
-
 /// Turns a language's source into decorations. Runs on every edit, so it
 /// must be fast.
 pub trait Decorator {
@@ -34,6 +32,21 @@ pub struct DecoratedNode {
     pub markers: Vec<Marker>,
     /// Where the node leads when followed (Cmd/Ctrl+click).
     pub link: Option<Link>,
+}
+
+/// Where a link leads, as written in the source; the app resolves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub dest: String,
+    pub kind: LinkKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// A URL or path, as in `[text](url)`.
+    Url,
+    /// A note name, as in `[[Note]]`.
+    Wiki,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,7 +133,7 @@ mod tests {
     fn the_innermost_link_wins() {
         let link = |dest: &str| Link {
             dest: dest.into(),
-            wiki: false,
+            kind: LinkKind::Url,
         };
         let decorations = Decorations {
             nodes: vec![
