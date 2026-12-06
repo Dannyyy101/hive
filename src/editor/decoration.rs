@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 
-use gpui::{AnyElement, App, Window};
+use gpui::{AnyElement, App, Pixels, Point, Window};
 
 /// Draws closed widget nodes (a table, a code block, a paragraph with
 /// images) as the elements shown in place of their lines.
@@ -20,6 +20,20 @@ pub trait WidgetRenderer {
     /// The element shown for `widget`. Called every frame for the widgets
     /// on screen; its height is measured with the editor's width.
     fn render(&self, widget: Widget, window: &mut Window, cx: &mut App) -> AnyElement;
+
+    /// Where in `widget.source` the source of what the widget shows at
+    /// `position` is (relative to its top left, the widget laid out
+    /// `width` wide): a click there puts the cursor there. `None` if it
+    /// can't tell; the click then lands at the widget's start.
+    fn offset_at(
+        &self,
+        _widget: Widget,
+        _position: Point<Pixels>,
+        _width: Pixels,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
 }
 
 /// A closed widget node, to be drawn.

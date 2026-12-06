@@ -265,6 +265,26 @@ impl Preview {
         )
     }
 
+    /// Where in `source` the character is that the slice drawn for it (see
+    /// [`Preview::render_slice`]) shows at `position`, relative to the
+    /// slice's top left, the slice being `width` wide: before or after the
+    /// character closest to it, whichever side is nearer.
+    pub fn slice_offset(
+        &self,
+        source: &str,
+        offset: usize,
+        position: gpui::Point<Pixels>,
+        width: Pixels,
+    ) -> Option<usize> {
+        let blocks = self.blocks.as_ref()?;
+        let block = blocks.find(source, offset)?;
+        let position = (f32::from(position.x), f32::from(position.y));
+        let at = blocks.offset_at(block, position, f32::from(width))?;
+        // The block's source follows the space `source` starts with.
+        let space = source.len() - source.trim_start().len();
+        Some(space + at - blocks.range(block).start)
+    }
+
     /// The live editor's column is `width` pt wide (at the zoom where
     /// Typst's text is as large as the editor's): once it keeps that width,
     /// the document is compiled for it.

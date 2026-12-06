@@ -190,12 +190,23 @@ impl TextLayout {
 
     /// The source of the widget shown at `y`, in content coordinates.
     pub fn widget_at(&self, y: Pixels) -> Option<Range<usize>> {
+        self.widget_at_position(point(px(0.), y))
+            .map(|(source, _)| source)
+    }
+
+    /// The source of the widget shown at `position`, in content
+    /// coordinates, and the position relative to the widget's top left.
+    pub fn widget_at_position(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(Range<usize>, Point<Pixels>)> {
         let ix = self
             .lines
-            .partition_point(|line| line.top <= y)
+            .partition_point(|line| line.top <= position.y)
             .saturating_sub(1);
-        self.lines.get(ix).filter(|line| line.widget)?;
-        Some(self.map.lines()[ix].source.clone())
+        let line = self.lines.get(ix).filter(|line| line.widget)?;
+        let local = point(position.x, position.y - line.top);
+        Some((self.map.lines()[ix].source.clone(), local))
     }
 
     /// Closest source offset to `position`, in content coordinates.

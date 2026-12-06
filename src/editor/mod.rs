@@ -820,10 +820,33 @@ impl Editor {
 
     // --- Mouse -------------------------------------------------------------
 
-    fn offset_for_mouse(&mut self, position: Point<Pixels>, window: &mut Window) -> usize {
-        self.layout(window).map_or(0, |layout| {
-            layout.offset_for_position(layout.window_to_content(position))
-        })
+    /// The source offset shown at `position`, in window coordinates. On a
+    /// widget it's where the widget says it shows the source there, if it
+    /// can tell.
+    fn offset_for_mouse(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> usize {
+        let Some(layout) = self.layout(window) else {
+            return 0;
+        };
+        let position = layout.window_to_content(position);
+        if let Some((source, local)) = layout.widget_at_position(position)
+            && let Some(language) = self.language()
+        {
+            let widget = Widget {
+                language,
+                offset: source.start,
+                source: &self.buffer().text()[source.clone()],
+            };
+            let width = layout.bounds.size.width;
+            if let Some(offset) = self.widgets.offset_at(widget, local, width, cx) {
+                return (source.start + offset).min(source.end);
+            }
+        }
+        layout.offset_for_position(position)
     }
 
     fn on_mouse_down(
@@ -839,7 +862,7 @@ impl Editor {
         {
             return self.toggle(checkbox, cx);
         }
-        let offset = self.offset_for_mouse(event.position, window);
+        let offset = self.offset_for_mouse(event.position, window, cx);
         // Cmd/Ctrl+click follows a link; a plain click places the cursor.
         if event.modifiers.secondary()
             && let Some(link) = self.decorations.link_at(offset)
@@ -907,7 +930,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            let offset = self.offset_for_mouse(event.position, window);
+            let offset = self.offset_for_mouse(event.position, window, cx);
             self.change(cx, |buffer| buffer.move_to(offset, true));
         }
     }
@@ -1593,6 +1616,18 @@ mod tests {
                 })
                 .expect("a slice for every widget")
         }
+
+        fn offset_at(
+            &self,
+            widget: Widget,
+            position: Point<Pixels>,
+            width: Pixels,
+            cx: &mut App,
+        ) -> Option<usize> {
+            self.0
+                .read(cx)
+                .slice_offset(widget.source, widget.offset, position, width)
+        }
     }
 
     /// An editor showing the Typst `text` live, with the blocks of `text`
@@ -1651,6 +1686,38 @@ mod tests {
         editor.update(cx, |editor, cx| editor.set_live(false, cx));
         cx.run_until_parked();
         assert!(widget_heights(&editor, cx).is_empty(), "source again");
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_slice_puts_the_cursor_at_the_source_shown_there(cx: &mut TestAppContext) {
+        const TEXT: &str = "= Title\n\n  Hello world\n";
+        let (editor, cx) = typst_live(TEXT, cx);
+        // The cursor is in the heading; the paragraph is display line 2.
+        let click = |x: f32, editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            let at = editor.read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().expect("laid out");
+                let line = &layout.lines[2];
+                assert!(line.widget);
+                let x = if x < 0. {
+                    layout.bounds.size.width + px(x)
+                } else {
+                    px(x)
+                };
+                layout.content_to_window(point(x, line.top + line.height() / 2.))
+            });
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cursor(editor, cx)
+        };
+
+        assert_eq!(
+            click(1., &editor, cx),
+            TEXT.find('H').unwrap(),
+            "before the H"
+        );
+        move_cursor(&editor, 0, cx);
+        cx.run_until_parked();
+        let end = TEXT.find("world").unwrap() + "world".len();
+        assert_eq!(click(-1., &editor, cx), end, "past the end of the line");
     }
 
     #[gpui::test]

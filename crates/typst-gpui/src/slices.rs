@@ -194,6 +194,11 @@ impl BlockMap {
         &self.document
     }
 
+    /// The source of `block`.
+    pub(crate) fn range(&self, block: usize) -> Range<usize> {
+        self.blocks[block].range.clone()
+    }
+
     /// Where the slice of `block` is on the pages.
     pub(crate) fn pieces(&self, block: usize) -> &[Piece] {
         &self.blocks[block].pieces

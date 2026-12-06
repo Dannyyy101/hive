@@ -94,7 +94,8 @@ macOS) on a link follows it like a click in the preview.
 width of the editor, and every block (a paragraph, a heading, a list
 item, an equation, a figure) is shown as its slice of the real document,
 with numbering, references and show rules intact. The block under the
-cursor shows its source; rules and bindings without output of their own
+cursor shows its source, and clicking a word of a rendered block puts the
+cursor at that word in the source; rules and bindings without output of their own
 (`#set`, `#let`, comments) stay as dimmed source. Where blocks aren't laid
 out in the order of the source (columns, floats), they are shown as one.
 

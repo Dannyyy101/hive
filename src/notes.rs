@@ -12,8 +12,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Render, SharedString,
-    Subscription, Task, WeakEntity, Window, div, prelude::*, rgb,
+    AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Pixels, Point, Render,
+    SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, rgb,
 };
 
 use markdown_gpui::{Preview as MarkdownPreview, PreviewEvent};
@@ -585,6 +585,26 @@ impl WidgetRenderer for Widgets {
                 .child(widget.source.to_string())
                 .into_any_element()
         })
+    }
+
+    fn offset_at(
+        &self,
+        widget: Widget,
+        position: Point<Pixels>,
+        width: Pixels,
+        cx: &mut App,
+    ) -> Option<usize> {
+        match widget.language {
+            // A click on a table or an image opens it at its start.
+            Language::Markdown => None,
+            Language::Typst => self
+                .typst
+                .read_with(cx, |preview, _| {
+                    preview.slice_offset(widget.source, widget.offset, position, width)
+                })
+                .ok()
+                .flatten(),
+        }
     }
 }
 
