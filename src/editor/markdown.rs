@@ -2,7 +2,11 @@
 
 use markdown_gpui::live::{self, NodeKind};
 
-use super::decoration::{DecoratedNode, Decorations, Decorator, Link, LinkKind, Marker, Style};
+use std::ops::Range;
+
+use super::decoration::{
+    Checkbox, DecoratedNode, Decorations, Decorator, Link, LinkKind, Marker, Style,
+};
 
 pub struct Markdown;
 
@@ -22,7 +26,18 @@ impl Decorator for Markdown {
                     })
                     .collect();
                 DecoratedNode {
-                    range: node.open_range,
+                    // A widget replaces whole lines, and the cursor anywhere
+                    // on them opens it (an indented code block's indent).
+                    range: if node.widget {
+                        whole_lines(text, node.open_range)
+                    } else {
+                        node.open_range
+                    },
+                    widget: node.widget,
+                    checkbox: node.checkbox.map(|checkbox| Checkbox {
+                        toggled: checkbox.toggled(),
+                        range: checkbox.range,
+                    }),
                     styles,
                     markers: node
                         .markers
@@ -48,6 +63,15 @@ impl Decorator for Markdown {
             .collect();
         Decorations { nodes }
     }
+}
+
+/// `range` widened to the start and end of the lines it touches.
+fn whole_lines(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = text[..range.start].rfind('\n').map_or(0, |ix| ix + 1);
+    let end = text[range.end..]
+        .find('\n')
+        .map_or(text.len(), |ix| range.end + ix);
+    start..end
 }
 
 /// How a node of `kind` is shown, markers aside.
@@ -159,5 +183,40 @@ mod tests {
         let map = DisplayMap::decorated(text, None, &decorations, &[]);
         let levels: Vec<_> = map.lines().iter().map(|line| line.heading).collect();
         assert_eq!(levels, [Some(2), None]);
+    }
+
+    #[test]
+    fn tables_code_and_images_are_widgets_on_whole_lines() {
+        let text = "a\n\n    code\n\n| x |\n|---|\n\n![i](a.png)\n";
+        let decorations = Markdown.decorate(text);
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        let widgets: Vec<_> = map
+            .lines()
+            .iter()
+            .filter(|line| line.widget)
+            .map(|line| &text[line.source.clone()])
+            .collect();
+        assert_eq!(widgets, ["    code", "| x |\n|---|", "![i](a.png)"]);
+
+        let open = decorations.open_nodes(&(3..3));
+        let map = DisplayMap::decorated(text, None, &decorations, &open);
+        assert!(
+            !map.lines()[2].widget,
+            "the cursor in the indent opens the code block"
+        );
+    }
+
+    #[test]
+    fn a_task_shows_a_box_that_toggles() {
+        let text = "- [ ] task";
+        let decorations = Markdown.decorate(text);
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        assert_eq!(map.lines()[0].text, "☐ task");
+        let checkbox = decorations
+            .nodes
+            .iter()
+            .find_map(|node| node.checkbox.clone())
+            .expect("a checkbox");
+        assert_eq!((checkbox.range, checkbox.toggled), (2..5, "[x]"));
     }
 }

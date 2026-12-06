@@ -9,8 +9,9 @@
 //!
 //! [Decorations](super::decoration) style parts of a line and hide or
 //! replace the markers of closed nodes; a replaced marker becomes an atomic
-//! chunk, which the cursor can't enter. Without decorations every offset
-//! maps to itself.
+//! chunk, which the cursor can't enter. A closed widget node becomes one
+//! display line for all its source lines, shown as a widget; all of it is
+//! one atomic chunk. Without decorations every offset maps to itself.
 
 use std::ops::Range;
 
@@ -99,7 +100,8 @@ struct Chunk {
 /// One line of the display.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DisplayLine {
-    /// The line in the buffer, without its `\n`.
+    /// The line in the buffer, without its `\n`; for a widget, all its
+    /// lines.
     pub source: Range<usize>,
     /// What is shown for it.
     pub text: String,
@@ -109,6 +111,8 @@ pub struct DisplayLine {
     pub heading: Option<u8>,
     /// The line is drawn as a horizontal rule.
     pub rule: bool,
+    /// The line is a widget drawn from its source; its text is empty.
+    pub widget: bool,
     /// Sorted, gapless, covering both `source` and `text`; never empty.
     chunks: Vec<Chunk>,
 }
@@ -205,9 +209,12 @@ impl DisplayMap {
         decorations: &Decorations,
         open: &[usize],
     ) -> Self {
-        let (mut replacements, mut spans) = (Vec::new(), Vec::new());
+        let (mut replacements, mut spans, mut widgets) = (Vec::new(), Vec::new(), Vec::new());
         for (ix, node) in decorations.nodes.iter().enumerate() {
             let is_open = open.binary_search(&ix).is_ok();
+            if node.widget && !is_open {
+                widgets.push(node.range.clone());
+            }
             // An open rule shows its `---` instead of the line.
             spans.extend(
                 node.styles
@@ -238,14 +245,45 @@ impl DisplayMap {
             }
             valid
         });
+        widgets.sort_by_key(|range| range.start);
+        let mut end = 0;
+        widgets.retain(|range| {
+            let valid = range.start >= end
+                && range.end <= text.len()
+                && (range.start == 0 || text[..range.start].ends_with('\n'))
+                && (range.end == text.len() || text[range.end..].starts_with('\n'));
+            debug_assert!(valid, "bad widget {range:?}");
+            if valid {
+                end = range.end + 1;
+            }
+            valid
+        });
 
         let mut lines = Vec::new();
-        let (mut replacement, mut span) = (0, 0);
+        let (mut replacement, mut span, mut widget) = (0, 0, 0);
         let mut spanning: Vec<(Range<usize>, Style)> = Vec::new();
         let mut start = 0;
+        // The end of the widget the lines up to it belong to.
+        let mut in_widget = None;
         for line_text in text.split('\n') {
             let source = start..start + line_text.len();
             start = source.end + 1;
+
+            if in_widget.is_some_and(|end| source.start <= end) {
+                continue;
+            }
+            if let Some(range) = widgets.get(widget).filter(|r| r.start == source.start) {
+                while replacements
+                    .get(replacement)
+                    .is_some_and(|(r, _)| r.end <= range.end)
+                {
+                    replacement += 1;
+                }
+                lines.push(DisplayLine::widget(range.clone()));
+                in_widget = Some(range.end);
+                widget += 1;
+                continue;
+            }
 
             let first = replacement;
             while replacements
@@ -353,7 +391,28 @@ impl DisplayLine {
             runs: Vec::new(),
             heading: None,
             rule: false,
+            widget: false,
             chunks,
+        }
+    }
+
+    /// The widget for the source lines at `source`.
+    fn widget(source: Range<usize>) -> Self {
+        Self {
+            text: String::new(),
+            runs: vec![Run {
+                len: 0,
+                style: RunStyle::default(),
+            }],
+            heading: None,
+            rule: false,
+            widget: true,
+            chunks: vec![Chunk {
+                source: source.clone(),
+                display: 0..0,
+                kind: ChunkKind::Atomic,
+            }],
+            source,
         }
     }
 
@@ -507,6 +566,7 @@ mod tests {
             }],
             heading: None,
             rule: false,
+            widget: false,
             text,
             chunks,
         };
@@ -579,7 +639,7 @@ mod tests {
             range: 2..7,
             styles: vec![(2..7, Style::Bold)],
             markers: vec![hidden(2..4), hidden(5..7)],
-            link: None,
+            ..DecoratedNode::default()
         }
     }
 
@@ -712,5 +772,39 @@ mod tests {
             ],
             "the composition's end splits the bold run"
         );
+    }
+
+    #[test]
+    fn a_closed_widget_is_one_line_for_all_its_source_lines() {
+        let text = "a\n```\nx\n```\nb";
+        let decorations = Decorations {
+            nodes: vec![DecoratedNode {
+                range: 2..11,
+                widget: true,
+                markers: vec![Marker {
+                    range: 2..5,
+                    shown_as: None,
+                }],
+                ..DecoratedNode::default()
+            }],
+        };
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        let lines: Vec<_> = map
+            .lines()
+            .iter()
+            .map(|line| (line.source.clone(), line.text.as_str(), line.widget))
+            .collect();
+        assert_eq!(
+            lines,
+            [(0..1, "a", false), (2..11, "", true), (12..13, "b", false)]
+        );
+        // All of it is atomic: inside goes to its start, the end stays.
+        assert_eq!(map.to_display(7), point(1, 0));
+        assert_eq!(map.to_display(11), point(1, 0));
+        assert_eq!(map.to_source(point(1, 0)), 2);
+        assert_eq!(map.to_display(12), point(2, 0));
+
+        let open = DisplayMap::decorated(text, None, &decorations, &[0]);
+        assert_eq!(open.lines().len(), 5, "open, it shows its source");
     }
 }

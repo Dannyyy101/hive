@@ -47,6 +47,8 @@ pub const ADD_MODULE_HINT: &str =
 
 pub const UNTITLED: &str = "Untitled";
 
+pub const NO_VIEWS: &str = "Only Markdown and Typst files have views to choose from.";
+
 pub fn unsaved_elsewhere(count: usize) -> String {
     format!("{count} more unsaved")
 }
@@ -56,6 +58,9 @@ pub fn unsaved_elsewhere(count: usize) -> String {
 pub const CMD_CREATE: &str = "File: Create";
 pub const CMD_DELETE: &str = "File: Delete";
 pub const CMD_SAVE: &str = "File: Save";
+pub const CMD_VIEW_SOURCE: &str = "View: Source";
+pub const CMD_VIEW_LIVE: &str = "View: Live";
+pub const CMD_VIEW_SPLIT: &str = "View: Split";
 
 pub const FIND_FILE: &str = "Find a file …";
 pub const FIND_COMMAND: &str = "Find a command …";

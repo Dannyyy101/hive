@@ -3,13 +3,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Style, TextAlign, Window, fill,
-    point, px, relative, rgb, rgba, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, ElementInputHandler,
+    Entity, GlobalElementId, InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Style,
+    TextAlign, Window, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use super::{
     Editor,
+    decoration::RenderWidget,
     layout::{ShapeStyle, TextLayout},
 };
 use crate::theme;
@@ -24,6 +25,8 @@ pub(super) struct EditorPrepaint {
     matches: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
+    /// The widgets on screen, prepainted where their lines are.
+    widgets: Vec<AnyElement>,
 }
 
 impl IntoElement for EditorElement {
@@ -86,19 +89,51 @@ impl Element for EditorElement {
         let line_height = window.line_height();
         // The cache is taken out for the duration of shaping and put back
         // with the layout.
-        let (key, decorations, mut cache) = self.editor.update(cx, |editor, _| {
+        let (key, decorations, mut cache, anchor) = self.editor.update(cx, |editor, _| {
             let key = editor.shape_key(style, line_height);
             let cache = std::mem::take(&mut editor.shape_cache);
-            (key, editor.decorations.clone(), cache)
+            (key, editor.decorations.clone(), cache, editor.anchor.take())
         });
+        let render = self.editor.read(cx).render_widget.clone();
         let shaped = cache.layout(
             key.clone(),
             self.editor.read(cx).buffer().text(),
             &decorations,
             window,
         );
-        let mut layout = TextLayout::new(bounds, scroll_y, key, shaped);
+        let mut layout = TextLayout::new(bounds, scroll_y, key.clone(), shaped);
 
+        // Widgets not measured yet, and those on screen (an image that
+        // loaded since changes their height), are measured; if a height
+        // changed, the lines below move.
+        let sources = self.widget_sources(&layout, cx);
+        let mut widgets: Vec<(usize, AnyElement)> = Vec::new();
+        let mut changed = false;
+        for (ix, source) in &sources {
+            let line = &layout.lines[*ix];
+            let on_screen = line.is_within(scroll_y, scroll_y + bounds.size.height);
+            if on_screen || cache.widget_height(source).is_none() {
+                let (element, height) =
+                    measure(&render, *ix, source, bounds.size.width, window, cx);
+                changed |= cache.set_widget_height(source, height);
+                widgets.push((*ix, element));
+            }
+        }
+        if changed {
+            let shaped = cache.layout(
+                key.clone(),
+                self.editor.read(cx).buffer().text(),
+                &decorations,
+                window,
+            );
+            layout = TextLayout::new(bounds, scroll_y, key.clone(), shaped);
+        }
+
+        // Nodes above the cursor may have opened or closed: the cursor's
+        // line stays where it was on screen.
+        if let Some(anchor) = anchor.filter(|anchor| anchor.is_for(&key)) {
+            scroll_y = layout.position_for_offset(anchor.offset).y - anchor.y;
+        }
         let cursor_pos = layout.position_for_offset(cursor);
         let cursor_height = layout.row_height_for_offset(cursor);
         if autoscroll {
@@ -148,6 +183,37 @@ impl Element for EditorElement {
             layout.range_quads(&selected_range, rgba(theme::SELECTION), &mut selection);
         }
 
+        // The widgets on screen after scrolling, where their lines are.
+        let mut on_screen = Vec::new();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (ix, source) in sources {
+                let line = &layout.lines[ix];
+                if !line.is_within(scroll_y, scroll_y + bounds.size.height) {
+                    continue;
+                }
+                let element = match widgets.iter().position(|(measured, _)| *measured == ix) {
+                    Some(at) => widgets.swap_remove(at).1,
+                    None => {
+                        // Scrolled into view just now: measured late, so a
+                        // changed height only shows on the next frame.
+                        let (element, height) =
+                            measure(&render, ix, &source, bounds.size.width, window, cx);
+                        if cache.set_widget_height(&source, height) {
+                            window.request_animation_frame();
+                        }
+                        element
+                    }
+                };
+                let mut element = element;
+                element.prepaint_at(
+                    layout.content_to_window(point(px(0.), line.top)),
+                    window,
+                    cx,
+                );
+                on_screen.push(element);
+            }
+        });
+
         let layout = Rc::new(layout);
         self.editor.update(cx, |editor, _| {
             editor.scroll_y = scroll_y;
@@ -161,6 +227,7 @@ impl Element for EditorElement {
             matches,
             selection,
             cursor: cursor_quad,
+            widgets: on_screen,
         }
     }
 
@@ -191,7 +258,7 @@ impl Element for EditorElement {
                 window.paint_quad(quad);
             }
 
-            for line in layout.lines.iter() {
+            for line in layout.lines.iter().filter(|line| !line.widget) {
                 let origin = layout.content_to_window(point(px(0.), line.top));
                 if origin.y + line.height() < bounds.top() || origin.y > bounds.bottom() {
                     continue;
@@ -208,6 +275,9 @@ impl Element for EditorElement {
                     .paint(origin, line.line_height, TextAlign::Left, None, window, cx)
                     .ok();
             }
+            for widget in &mut prepaint.widgets {
+                widget.paint(window, cx);
+            }
 
             if focus_handle.is_focused(window)
                 && let Some(cursor) = prepaint.cursor.take()
@@ -216,4 +286,41 @@ impl Element for EditorElement {
             }
         });
     }
+}
+
+impl EditorElement {
+    /// The source of every widget line in `layout`, by line index.
+    fn widget_sources(&self, layout: &TextLayout, cx: &App) -> Vec<(usize, String)> {
+        let text = self.editor.read(cx).buffer().text();
+        layout
+            .map
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.widget)
+            .map(|(ix, line)| (ix, text[line.source.clone()].to_string()))
+            .collect()
+    }
+}
+
+/// The widget for `source` on display line `ix`, laid out at `width`, and
+/// its height. Each widget gets an id of its own, so the element state of
+/// its contents (e.g. a link's pressed state) isn't shared with another
+/// widget's that has the same ids.
+fn measure(
+    render: &RenderWidget,
+    ix: usize,
+    source: &str,
+    width: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) -> (AnyElement, Pixels) {
+    let mut element = div()
+        .id(("widget", ix))
+        .w_full()
+        .child(render(source, window, cx))
+        .into_any_element();
+    let available = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
+    let height = element.layout_as_root(available, window, cx).height;
+    (element, height)
 }

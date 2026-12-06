@@ -30,6 +30,27 @@ pub struct Node {
     pub open_range: Range<usize>,
     /// Syntax inside `range`, in order and never spanning a line break.
     pub markers: Vec<Marker>,
+    /// A top-level table, code block or paragraph with an image: an editor
+    /// can show it drawn, as a widget in place of its lines, while it is
+    /// closed.
+    pub widget: bool,
+    /// For a task list item: its `[ ]` or `[x]`.
+    pub checkbox: Option<Checkbox>,
+}
+
+/// The `[ ]` or `[x]` of a task list item. Its marker shows it as a box
+/// while the item is closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkbox {
+    pub range: Range<usize>,
+    pub checked: bool,
+}
+
+impl Checkbox {
+    /// What the source becomes when the box is clicked.
+    pub fn toggled(&self) -> &'static str {
+        if self.checked { "[ ]" } else { "[x]" }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +115,8 @@ struct Frame {
     first_node: usize,
     /// For a quote: how many quotes it is nested in.
     depth: usize,
+    /// For a task list item: its checkbox.
+    checkbox: Option<Checkbox>,
 }
 
 #[derive(Clone)]
@@ -127,6 +150,7 @@ impl Builder<'_> {
                         children: Vec::new(),
                         first_node: self.nodes.len(),
                         depth,
+                        checkbox: None,
                     });
                 }
                 // Lists and table rows and cells are no nodes of their own:
@@ -155,7 +179,22 @@ impl Builder<'_> {
                 open_range: trim_end(self.text, range.clone()),
                 markers: markers(self.text, &range, &[], &NodeKind::Rule),
                 range,
+                widget: false,
+                checkbox: None,
             }),
+            // Content of the paragraph or item it's in, but the item's
+            // checkbox: shown as a box by the item.
+            Event::TaskListMarker(checked) => {
+                self.child(range.clone(), false);
+                if let Some(item) = self
+                    .open
+                    .iter_mut()
+                    .rev()
+                    .find(|frame| frame.kind == NodeKind::ListItem)
+                {
+                    item.checkbox = Some(Checkbox { range, checked });
+                }
+            }
             // Text, breaks, inline HTML, task list markers: content.
             _ => self.child(range, false),
         }
@@ -179,7 +218,20 @@ impl Builder<'_> {
         let block = is_block(&frame.kind);
         self.child(frame.range.clone(), block);
         let content: Vec<Range<usize>> = frame.children.iter().map(|c| c.range.clone()).collect();
-        let markers = markers(self.text, &frame.range, &content, &frame.kind);
+        let mut markers = markers(self.text, &frame.range, &content, &frame.kind);
+        if let Some(checkbox) = &frame.checkbox {
+            add_checkbox(&mut markers, checkbox);
+        }
+        // Only at the top level: a widget replaces whole lines, which a
+        // nested block shares with its list's or quote's markers.
+        let widget = self.open.is_empty()
+            && match frame.kind {
+                NodeKind::CodeBlock | NodeKind::Table => true,
+                NodeKind::Paragraph => self.nodes[frame.first_node..]
+                    .iter()
+                    .any(|node| node.kind == NodeKind::Image),
+                _ => false,
+            };
         // A list item opens only on its own lines, not on a nested list's.
         let own_end = match frame.kind {
             NodeKind::ListItem => frame
@@ -199,6 +251,8 @@ impl Builder<'_> {
             range: frame.range,
             open_range,
             markers,
+            widget,
+            checkbox: frame.checkbox,
         });
     }
 
@@ -251,6 +305,8 @@ impl Builder<'_> {
                     open_range: trim_end(self.text, span.clone()),
                     range: span,
                     markers,
+                    widget: false,
+                    checkbox: None,
                 });
             }
         }
@@ -259,6 +315,8 @@ impl Builder<'_> {
             open_range: trim_end(self.text, frame.range.clone()),
             range: frame.range,
             markers: rest,
+            widget: false,
+            checkbox: None,
         });
     }
 
@@ -279,6 +337,8 @@ impl Builder<'_> {
                 hidden(range.end - closing..range.end),
             ],
             range,
+            widget: false,
+            checkbox: None,
         });
     }
 }
@@ -393,6 +453,26 @@ fn markers(
         }
     }
     markers
+}
+
+/// Shows a task item's `checkbox` as a box among its `markers`, in place
+/// of the bullet: `- [ ] a` reads `☐ a`. A number stays.
+fn add_checkbox(markers: &mut Vec<Marker>, checkbox: &Checkbox) {
+    if let Some(bullet) = markers
+        .first_mut()
+        .filter(|marker| marker.shown_as.as_deref() == Some("• "))
+    {
+        bullet.shown_as = Some(String::new());
+    }
+    let shown_as = if checkbox.checked { "☑" } else { "☐" };
+    let at = markers.partition_point(|marker| marker.range.start < checkbox.range.start);
+    markers.insert(
+        at,
+        Marker {
+            range: checkbox.range.clone(),
+            shown_as: Some(shown_as.into()),
+        },
+    );
 }
 
 /// What a marker shows while its node is closed (see [`Marker::shown_as`]).
@@ -621,11 +701,63 @@ mod tests {
             node("3. a\n", NodeKind::ListItem),
             ("3. a", vec![("3. ", None)])
         );
+    }
+
+    #[test]
+    fn a_task_shows_a_box_instead_of_its_bullet() {
         assert_eq!(
             node("- [ ] task\n", NodeKind::ListItem).1,
-            vec![("- ", Some("• "))],
-            "the checkbox is content"
+            vec![("- ", HIDDEN), ("[ ]", Some("☐"))]
         );
+        assert_eq!(
+            node("2. [x] done\n", NodeKind::ListItem).1,
+            vec![("2. ", None), ("[x]", Some("☑"))]
+        );
+        let text = "- [ ] a\n\n- [X] b\n";
+        let boxes: Vec<_> = parse(text)
+            .into_iter()
+            .filter_map(|node| node.checkbox)
+            .map(|checkbox| (&text[checkbox.range.clone()], checkbox.toggled()))
+            .collect();
+        assert_eq!(
+            boxes,
+            [("[ ]", "[x]"), ("[X]", "[ ]")],
+            "also in loose lists"
+        );
+    }
+
+    /// The source of the nodes shown as widgets.
+    fn widgets(text: &str) -> Vec<&str> {
+        let mut nodes = parse(text);
+        nodes.sort_by_key(|node| node.range.start);
+        nodes
+            .into_iter()
+            .filter(|node| node.widget)
+            .map(|node| &text[node.open_range])
+            .collect()
+    }
+
+    #[test]
+    fn top_level_tables_code_and_images_are_widgets() {
+        let text = "a\n\n```\ncode\n```\n\n| a |\n|---|\n| 1 |\n\n![x](a.png)\n\n\
+            text ![y](b.png) more\n\n    indented\n";
+        assert_eq!(
+            widgets(text),
+            [
+                "```\ncode\n```",
+                "| a |\n|---|\n| 1 |",
+                "![x](a.png)",
+                "text ![y](b.png) more",
+                "indented"
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_blocks_are_no_widgets() {
+        assert!(widgets("- ```\n  code\n  ```\n").is_empty());
+        assert!(widgets("> ![x](a.png)\n").is_empty());
+        assert!(widgets("# ![x](a.png)\n").is_empty(), "a heading isn't one");
     }
 
     #[test]
