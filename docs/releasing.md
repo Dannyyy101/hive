@@ -50,8 +50,7 @@ Then:
    titles for users, move anything breaking to the top. That section is the
    text of the GitHub Release.
 2. Commit it as `chore: release v0.2.0`, push the branch and open the PR.
-   CI runs as usual, and the Release workflow does a dry run because
-   `Cargo.toml` changed.
+   CI runs as usual.
 
 ## 2. Tag
 
@@ -88,8 +87,7 @@ Only the owner tags, just as only the owner merges.
 4. **publish** creates a **draft** release for the tag. It contains the
    archives, a `SHA256SUMS` file, and the changelog section as notes.
 
-The build is cold on a tag (the cache from pull requests isn't visible
-there), so expect it to take about 30 minutes.
+Release builds don't use a cache, so expect about 30 minutes.
 
 ## 4. Publish
 
@@ -112,9 +110,10 @@ Then click **Publish release**.
 
 ## Dry runs
 
-Pull requests that touch `release.yml`, `.github/actions/`, `packaging/`,
-`cliff.toml`, `Cargo.toml` or `Cargo.lock` run the workflow without
-`publish`. You can also start it by hand under *Actions → Release → Run
+Pull requests that touch `release.yml`, `.github/actions/`, `packaging/`
+or `cliff.toml` run the workflow without `publish`. Release PRs themselves
+don't, so start a dry run by hand before tagging if dependencies or
+`[profile.release]` changed since the last release. You can also start it by hand under *Actions → Release → Run
 workflow*. The archives show up as artifacts of the run.
 
 ## Not done yet

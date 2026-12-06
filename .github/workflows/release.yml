@@ -6,7 +6,8 @@ name: Release
 #
 # Pull requests that change the release setup, and manual runs, do a dry
 # run: everything up to the archives (kept as workflow artifacts), no
-# release.
+# release. It builds from scratch (~30 min), so it doesn't run for every
+# dependency change.
 
 on:
   push:
@@ -17,8 +18,6 @@ on:
       - .github/actions/**
       - packaging/**
       - cliff.toml
-      - Cargo.toml
-      - Cargo.lock
   workflow_dispatch:
 
 permissions:
@@ -139,9 +138,8 @@ jobs:
         if: runner.os == 'macOS'
         run: rustup target add x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release
+      # No cache: a tag can't restore caches saved by pull requests, and
+      # release caches would evict CI's from the 10 GB repository limit.
 
       - name: Build
         shell: bash
