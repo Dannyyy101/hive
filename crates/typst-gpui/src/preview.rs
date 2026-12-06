@@ -193,6 +193,7 @@ impl Preview {
             generation: self.sent,
             path: path.clone(),
             text: text.clone(),
+            inline: None,
         });
         self.status = Status::Compiling;
         cx.notify();

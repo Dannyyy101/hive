@@ -38,12 +38,12 @@ impl Rect {
         }
     }
 
-    fn mid_x(self) -> f32 {
+    pub fn mid_x(self) -> f32 {
         (self.x0 + self.x1) / 2.
     }
 
     /// Distance from `p` to the rect along each axis (0 inside).
-    fn distance(self, (x, y): (f32, f32)) -> (f32, f32) {
+    pub fn distance(self, (x, y): (f32, f32)) -> (f32, f32) {
         let dx = (self.x0 - x).max(x - self.x1).max(0.);
         let dy = (self.y0 - y).max(y - self.y1).max(0.);
         (dx, dy)
@@ -274,7 +274,7 @@ impl Collector<'_> {
 }
 
 /// Axis-aligned box around transformed corners (in pt, see [`TextIndex::new`]).
-fn bounding_rect(corners: [gpui::Point<gpui::Pixels>; 4]) -> Rect {
+pub(crate) fn bounding_rect(corners: [gpui::Point<gpui::Pixels>; 4]) -> Rect {
     let xs = corners.map(|p| f32::from(p.x));
     let ys = corners.map(|p| f32::from(p.y));
     Rect {

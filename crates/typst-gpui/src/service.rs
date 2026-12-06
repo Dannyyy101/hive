@@ -12,7 +12,7 @@ use futures::channel::mpsc::UnboundedSender;
 
 use crate::{
     compile::{self, Outcome},
-    world::{PreviewWorld, load_fonts},
+    world::{Inline, PreviewWorld, load_fonts},
 };
 
 pub struct Update {
@@ -21,6 +21,8 @@ pub struct Update {
     /// Main file, relative to the root, `/`-separated.
     pub path: String,
     pub text: String,
+    /// Compile it for the live editor.
+    pub inline: Option<Inline>,
 }
 
 pub enum Event {
@@ -66,6 +68,7 @@ fn run(root: PathBuf, requests: mpsc::Receiver<Update>, events: UnboundedSender<
         // one matters.
         let update = requests.try_iter().last().unwrap_or(first);
 
+        world.set_inline(update.inline);
         let event = match world.set_main(&update.path, update.text) {
             Ok(()) => Event::Compiled {
                 generation: update.generation,

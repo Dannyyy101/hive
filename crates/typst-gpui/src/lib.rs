@@ -22,7 +22,9 @@ mod preview;
 mod render;
 mod selection;
 mod service;
+mod slices;
 mod world;
 
 pub use compile::{Diagnostic, Severity};
 pub use preview::{Colors, Preview, bind_keys};
+pub use slices::BlockMap;
