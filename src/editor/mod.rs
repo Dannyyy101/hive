@@ -2073,6 +2073,67 @@ mod tests {
         assert_eq!(widget_line(&editor, 2, cx), None, "open, the match visible");
     }
 
+    /// How long the work done on every keystroke takes for large files:
+    /// decorating the whole text and building the display map, and for
+    /// Typst the compile the live view waits for. Run with
+    /// `cargo test --release -- --ignored --nocapture keystroke_cost`;
+    /// the numbers are in `docs/live-editor.md`.
+    #[test]
+    #[ignore]
+    fn keystroke_cost() {
+        fn time(label: &str, text: &str, decorate: impl Fn(&str) -> Decorations) {
+            let runs = 10;
+            let start = std::time::Instant::now();
+            let mut decorations = Decorations::default();
+            for _ in 0..runs {
+                decorations = decorate(text);
+            }
+            let decorating = start.elapsed() / runs;
+            let open = decorations.open_nodes(&(0..0));
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                display_map::DisplayMap::decorated(text, None, &decorations, &open);
+            }
+            let mapping = start.elapsed() / runs;
+            println!(
+                "{label} {} KB: decorate {decorating:?}, display map {mapping:?}",
+                text.len() / 1024
+            );
+        }
+        let markdown_block = "## Heading\n\nSome *emphasis*, **strong**, `code` and a [link](https://x.org) \
+            in a paragraph long enough to wrap, with [[a wiki link]] too.\n\n\
+            - item one\n- [ ] a task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n\n";
+        let typst_block = "== Heading\n\nSome _emphasis_, *strong*, `code` and a #link(\"https://x.org\")[link] \
+            in a paragraph long enough to wrap, with $x^2$ inline.\n\n- item one\n- item two\n\n\
+            $ sum_(k=0)^n k $\n\n#figure(rect(width: 1cm), caption: [A box])\n\n";
+        for kb in [100, 500] {
+            let markdown = markdown_block.repeat(kb * 1024 / markdown_block.len());
+            time("Markdown", &markdown, |text| Markdown.decorate(text));
+            let typst = typst_block.repeat(kb * 1024 / typst_block.len());
+            time("Typst source", &typst, |text| {
+                Typst {
+                    live: false,
+                    blocks: None,
+                }
+                .decorate(text)
+            });
+            let start = std::time::Instant::now();
+            let blocks = BlockMap::compile(&typst, 500.);
+            println!(
+                "Typst {} KB: compile and cut into blocks {:?} (in the background)",
+                typst.len() / 1024,
+                start.elapsed()
+            );
+            time("Typst live", &typst, |text| {
+                Typst {
+                    live: true,
+                    blocks: Some(&*blocks),
+                }
+                .decorate(text)
+            });
+        }
+    }
+
     #[test]
     fn ranges_follow_an_edit_unless_they_touch_it() {
         let edit = Edit::between("one two three", "one 2 three");
