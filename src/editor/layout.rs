@@ -1,7 +1,12 @@
 //! Shaping the display map's lines and mapping between offsets and
 //! positions on screen.
 
-use std::{collections::HashMap, ops::Range, rc::Rc};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher as _},
+    ops::Range,
+    rc::Rc,
+};
 
 use gpui::{
     Bounds, Font, Hsla, PaintQuad, Pixels, Point, Rgba, SharedString, TextRun, UnderlineStyle,
@@ -9,12 +14,17 @@ use gpui::{
 };
 
 use super::display_map::{DisplayMap, DisplayPoint, Run};
+use crate::buffer::Buffer;
 
 /// The shaped text of one frame plus where it sits on screen.
 pub(super) struct TextLayout {
     /// The visible text area, in window coordinates.
     pub bounds: Bounds<Pixels>,
     pub scroll_y: Pixels,
+    /// The text and style this layout was built for. Offsets from any
+    /// other revision of the text must not be looked up in it; see
+    /// `Editor::layout`.
+    pub key: ShapeKey,
     pub map: Rc<DisplayMap>,
     /// One entry per display line, in the same order; never empty.
     pub lines: Rc<Vec<Line>>,
@@ -38,9 +48,32 @@ impl Line {
     pub fn height(&self) -> Pixels {
         self.line_height * self.rows() as f32
     }
+
+    /// Top and bottom of the line's `row`, in content coordinates.
+    fn row_extent(&self, row: usize) -> Range<Pixels> {
+        let top = self.top + self.line_height * row as f32;
+        top..top + self.line_height
+    }
 }
 
 impl TextLayout {
+    pub fn new(
+        bounds: Bounds<Pixels>,
+        scroll_y: Pixels,
+        key: ShapeKey,
+        (map, lines): (Rc<DisplayMap>, Rc<Vec<Line>>),
+    ) -> Self {
+        let height = lines.last().map_or(px(0.), |line| line.top + line.height());
+        Self {
+            bounds,
+            scroll_y,
+            key,
+            map,
+            lines,
+            height,
+        }
+    }
+
     /// Top-left of the character at the source `offset`, in content
     /// coordinates.
     pub fn position_for_offset(&self, offset: usize) -> Point<Pixels> {
@@ -59,6 +92,41 @@ impl TextLayout {
     pub fn row_height_for_offset(&self, offset: usize) -> Pixels {
         let ix = self.map.to_display(offset).line;
         self.lines.get(ix).map_or(px(0.), |line| line.line_height)
+    }
+
+    /// The vertical extent of the row just above the one `offset` is shown
+    /// in; `None` in the first row.
+    pub fn row_above(&self, offset: usize) -> Option<Range<Pixels>> {
+        let (ix, row) = self.row_for_offset(offset);
+        if row > 0 {
+            Some(self.lines[ix].row_extent(row - 1))
+        } else {
+            let line = self.lines.get(ix.checked_sub(1)?)?;
+            Some(line.row_extent(line.rows() - 1))
+        }
+    }
+
+    /// The vertical extent of the row just below the one `offset` is shown
+    /// in; `None` in the last row.
+    pub fn row_below(&self, offset: usize) -> Option<Range<Pixels>> {
+        let (ix, row) = self.row_for_offset(offset);
+        let line = self.lines.get(ix)?;
+        if row + 1 < line.rows() {
+            Some(line.row_extent(row + 1))
+        } else {
+            Some(self.lines.get(ix + 1)?.row_extent(0))
+        }
+    }
+
+    /// The display line and the row within it that `offset` is shown in.
+    fn row_for_offset(&self, offset: usize) -> (usize, usize) {
+        let ix = self.map.to_display(offset).line;
+        let Some(line) = self.lines.get(ix) else {
+            return (ix, 0);
+        };
+        let y = self.position_for_offset(offset).y - line.top;
+        let row = (y / line.line_height).round() as usize;
+        (ix, row.min(line.rows() - 1))
     }
 
     /// Closest source offset to `position`, in content coordinates.
@@ -125,30 +193,57 @@ impl TextLayout {
 
 // --- Shaping cache ---------------------------------------------------------------
 
-/// Everything a frame's display map and shaped lines depend on.
+/// Everything a frame's display map and line positions depend on.
 #[derive(Clone, PartialEq)]
 pub(super) struct ShapeKey {
     /// Which document the text belongs to; revisions restart per document.
     pub document: u64,
     pub revision: u64,
     pub marked: Option<Range<usize>>,
-    pub style: BaseStyle,
+    pub style: ShapeStyle,
+    pub line_height: Pixels,
 }
 
-/// The editor's text style and width; shaped lines are only reused while
+impl ShapeKey {
+    /// The key for `buffer`'s current text, shown as document `document`.
+    pub fn new(document: u64, buffer: &Buffer, style: ShapeStyle, line_height: Pixels) -> Self {
+        Self {
+            document,
+            revision: buffer.revision(),
+            marked: buffer.marked(),
+            style,
+            line_height,
+        }
+    }
+}
+
+/// The editor's text style and width: everything shaping depends on
+/// besides a line's own text and runs. Shaped lines are only reused while
 /// it stays the same.
 #[derive(Clone, PartialEq)]
-pub(super) struct BaseStyle {
+pub(super) struct ShapeStyle {
     pub width: Pixels,
     pub font_size: Pixels,
-    pub line_height: Pixels,
     pub font: Font,
     pub color: Hsla,
 }
 
-/// Display text plus its style runs: everything a shaped line depends on
-/// besides the [`BaseStyle`].
-type ShapedText = (String, Vec<Run>);
+/// A shaped display line, with the text and runs it was shaped from.
+struct Shaped {
+    text: String,
+    runs: Vec<Run>,
+    line: WrappedLine,
+}
+
+/// The cache key for a display line: a hash of its text and runs, so
+/// looking a line up allocates nothing. Hits are confirmed against the
+/// stored text and runs.
+fn text_hash(text: &str, runs: &[Run]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    runs.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// The display map and shaped lines kept across frames: a frame that only
 /// blinks, scrolls or moves the cursor shapes nothing, and an edit
@@ -158,8 +253,8 @@ pub(super) struct ShapeCache {
     key: Option<ShapeKey>,
     map: Rc<DisplayMap>,
     lines: Rc<Vec<Line>>,
-    /// Shaped lines for the current base style.
-    by_text: HashMap<ShapedText, WrappedLine>,
+    /// Shaped lines for the current [`ShapeStyle`], by [`text_hash`].
+    by_text: HashMap<u64, Shaped>,
 }
 
 impl ShapeCache {
@@ -183,24 +278,33 @@ impl ShapeCache {
         let mut by_text = HashMap::with_capacity(previous.len());
 
         let map = DisplayMap::new(text, key.marked.clone());
-        let style = &key.style;
         let mut lines = Vec::with_capacity(map.lines().len());
         let mut top = px(0.);
         for display in map.lines() {
-            let cache_key = (display.text.clone(), display.runs.clone());
-            let shaped = match by_text.get(&cache_key) {
-                Some(shaped) => WrappedLine::clone(shaped),
-                None => {
-                    let shaped = previous
-                        .remove(&cache_key)
-                        .unwrap_or_else(|| shape(&display.text, &display.runs, style, window));
-                    by_text.insert(cache_key, shaped.clone());
-                    shaped
-                }
+            let (text, runs) = (&display.text, &display.runs);
+            let hash = text_hash(text, runs);
+            let is_hit = |shaped: &Shaped| shaped.text == *text && shaped.runs == *runs;
+            let shaped = if let Some(shaped) = by_text.get(&hash).filter(|s| is_hit(s)) {
+                WrappedLine::clone(&shaped.line)
+            } else {
+                let line = previous
+                    .remove(&hash)
+                    .filter(is_hit)
+                    .map(|shaped| shaped.line)
+                    .unwrap_or_else(|| shape(text, runs, &key.style, window));
+                // On a hash collision the later line wins; the earlier
+                // one is just shaped again next time.
+                let shaped = Shaped {
+                    text: text.clone(),
+                    runs: runs.clone(),
+                    line: line.clone(),
+                };
+                by_text.insert(hash, shaped);
+                line
             };
             let line = Line {
                 top,
-                line_height: style.line_height,
+                line_height: key.line_height,
                 shaped,
             };
             top += line.height();
@@ -216,7 +320,7 @@ impl ShapeCache {
 }
 
 /// Shapes one display line (no `\n`), soft-wrapped to the style's width.
-fn shape(text: &str, runs: &[Run], style: &BaseStyle, window: &mut Window) -> WrappedLine {
+fn shape(text: &str, runs: &[Run], style: &ShapeStyle, window: &mut Window) -> WrappedLine {
     let runs: Vec<TextRun> = runs
         .iter()
         .map(|run| TextRun {

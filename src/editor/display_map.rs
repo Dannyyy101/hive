@@ -9,8 +9,8 @@
 //!
 //! For now every line is shown as it is, so the mapping is the identity.
 //! Live editing (#35) adds decorations that hide or replace parts of a
-//! line; they become chunks whose source and display lengths differ, which
-//! the mapping below already handles.
+//! line; they become atomic chunks, which the mapping below already
+//! handles.
 
 use std::ops::Range;
 
@@ -36,19 +36,28 @@ pub struct Run {
     pub style: RunStyle,
 }
 
-/// A stretch of a line that maps source to display text. Where both
-/// ranges have the same length, offsets map one to one; otherwise the
-/// chunk is atomic and offsets inside it snap to its ends.
+/// How offsets inside a [`Chunk`] map between source and display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkKind {
+    /// Source text shown as it is: offsets map one to one.
+    Text,
+    /// Source text hidden or shown as something else (`**` → nothing,
+    /// `...` → `…`): offsets inside snap to its ends. Said explicitly
+    /// rather than inferred from the lengths, since a replacement can have
+    /// the same byte length as its source.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "created by decorations from #37 on")
+    )]
+    Atomic,
+}
+
+/// A stretch of a line that maps source to display text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Chunk {
     source: Range<usize>,
     display: Range<usize>,
-}
-
-impl Chunk {
-    fn is_identity(&self) -> bool {
-        self.source.len() == self.display.len()
-    }
+    kind: ChunkKind,
 }
 
 /// One line of the display.
@@ -65,6 +74,28 @@ pub struct DisplayLine {
 }
 
 impl DisplayLine {
+    /// Panics if the line breaks its invariants; `source_text` is the
+    /// buffer's whole text. Only run in debug builds and tests.
+    fn check(&self, source_text: &str) {
+        let total: usize = self.runs.iter().map(|run| run.len).sum();
+        assert_eq!(total, self.text.len(), "runs cover the text");
+        let (mut source, mut display) = (self.source.start, 0);
+        for chunk in &self.chunks {
+            assert_eq!((chunk.source.start, chunk.display.start), (source, display));
+            if chunk.kind == ChunkKind::Text {
+                assert_eq!(
+                    source_text[chunk.source.clone()],
+                    self.text[chunk.display.clone()],
+                    "text chunks show their source"
+                );
+            }
+            assert!(source_text.is_char_boundary(chunk.source.end));
+            assert!(self.text.is_char_boundary(chunk.display.end));
+            (source, display) = (chunk.source.end, chunk.display.end);
+        }
+        assert_eq!((source, display), (self.source.end, self.text.len()));
+    }
+
     /// The display column for a source offset inside (or at the ends of)
     /// this line.
     fn column_for_offset(&self, offset: usize) -> usize {
@@ -74,7 +105,7 @@ impl DisplayLine {
             .partition_point(|chunk| chunk.source.end < offset)
             .min(self.chunks.len() - 1);
         let chunk = &self.chunks[ix];
-        if chunk.is_identity() {
+        if chunk.kind == ChunkKind::Text {
             chunk.display.start + (offset - chunk.source.start)
         } else if offset == chunk.source.end {
             chunk.display.end
@@ -84,8 +115,8 @@ impl DisplayLine {
     }
 
     /// The source offset for a display column; columns inside an atomic
-    /// chunk go to whichever end is closer. Where chunks meet, visible text
-    /// wins over a hidden chunk.
+    /// chunk go to whichever end is closer, the start on a tie. Where
+    /// chunks meet, text wins over an atomic chunk.
     fn offset_for_column(&self, column: usize) -> usize {
         let column = column.min(self.text.len());
         let first = self
@@ -96,9 +127,9 @@ impl DisplayLine {
         let chunk = touching
             .iter()
             .take_while(|chunk| chunk.display.start <= column)
-            .find(|chunk| chunk.is_identity())
+            .find(|chunk| chunk.kind == ChunkKind::Text)
             .unwrap_or(&touching[0]);
-        if chunk.is_identity() {
+        if chunk.kind == ChunkKind::Text {
             chunk.source.start + (column - chunk.display.start)
         } else if column - chunk.display.start > chunk.display.end - column {
             chunk.source.end
@@ -130,10 +161,14 @@ impl DisplayMap {
                 chunks: vec![Chunk {
                     source: source.clone(),
                     display,
+                    kind: ChunkKind::Text,
                 }],
                 source,
             });
             start += line_text.len() + 1;
+        }
+        if cfg!(debug_assertions) {
+            lines.iter().for_each(|line| line.check(text));
         }
         Self { lines }
     }
@@ -267,33 +302,83 @@ mod tests {
         }
     }
 
-    #[test]
-    fn atomic_chunks_snap_to_their_ends() {
-        // "**a**" shown as "a": the markers are atomic, empty chunks.
+    /// A line showing `source` (all of the buffer) through `chunks`:
+    /// source ranges with what is shown for them.
+    fn decorated(source: &str, chunks: &[(Range<usize>, &str, ChunkKind)]) -> DisplayLine {
+        let mut text = String::new();
+        let chunks = chunks
+            .iter()
+            .map(|(range, shown, kind)| {
+                let display = text.len()..text.len() + shown.len();
+                text.push_str(shown);
+                Chunk {
+                    source: range.clone(),
+                    display,
+                    kind: *kind,
+                }
+            })
+            .collect();
         let line = DisplayLine {
-            source: 0..5,
-            text: "a".into(),
-            runs: vec![],
-            chunks: vec![
-                Chunk {
-                    source: 0..2,
-                    display: 0..0,
-                },
-                Chunk {
-                    source: 2..3,
-                    display: 0..1,
-                },
-                Chunk {
-                    source: 3..5,
-                    display: 1..1,
-                },
-            ],
+            source: 0..source.len(),
+            runs: vec![Run {
+                len: text.len(),
+                style: RunStyle::default(),
+            }],
+            text,
+            chunks,
         };
+        line.check(source);
+        line
+    }
+
+    use ChunkKind::{Atomic, Text};
+
+    #[test]
+    fn hidden_chunks_snap_to_their_ends() {
+        // "**a**" shown as "a": the markers are atomic and hidden.
+        let line = decorated(
+            "**a**",
+            &[(0..2, "", Atomic), (2..3, "a", Text), (3..5, "", Atomic)],
+        );
         assert_eq!(line.column_for_offset(1), 0, "inside the opening marker");
         assert_eq!(line.column_for_offset(2), 0);
         assert_eq!(line.column_for_offset(3), 1);
         assert_eq!(line.column_for_offset(4), 1, "inside the closing marker");
         assert_eq!(line.offset_for_column(0), 2, "the text, not the marker");
         assert_eq!(line.offset_for_column(1), 3);
+    }
+
+    #[test]
+    fn a_replacement_of_the_same_length_is_still_atomic() {
+        // "..." and "…" are both three bytes.
+        let line = decorated(
+            "a...b",
+            &[(0..1, "a", Text), (1..4, "…", Atomic), (4..5, "b", Text)],
+        );
+        assert_eq!(line.text, "a…b");
+        assert_eq!(line.column_for_offset(2), 1, "not inside the `…`");
+        assert_eq!(line.column_for_offset(3), 1);
+        assert_eq!(line.column_for_offset(4), 4);
+        assert_eq!(line.offset_for_column(1), 1);
+        assert_eq!(line.offset_for_column(4), 4);
+    }
+
+    #[test]
+    fn columns_inside_shown_replacements_go_to_the_closer_end() {
+        // "[[note]]" shown as "note".
+        let line = decorated("[[note]]", &[(0..8, "note", Atomic)]);
+        assert_eq!(line.offset_for_column(0), 0);
+        assert_eq!(line.offset_for_column(1), 0, "closer to the start");
+        assert_eq!(line.offset_for_column(2), 0, "a tie goes to the start");
+        assert_eq!(line.offset_for_column(3), 8, "closer to the end");
+        assert_eq!(line.offset_for_column(4), 8);
+        assert_eq!(line.column_for_offset(5), 0);
+        assert_eq!(line.column_for_offset(8), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "text chunks show their source")]
+    fn a_text_chunk_must_show_its_source() {
+        decorated("abc", &[(0..3, "xyz", Text)]);
     }
 }

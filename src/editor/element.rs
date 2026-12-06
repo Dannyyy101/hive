@@ -10,7 +10,7 @@ use gpui::{
 
 use super::{
     Editor,
-    layout::{BaseStyle, ShapeKey, TextLayout},
+    layout::{ShapeKey, ShapeStyle, TextLayout},
 };
 use crate::theme;
 
@@ -77,32 +77,24 @@ impl Element for EditorElement {
         let searched = (editor.document_generation, buffer.revision());
 
         let text_style = window.text_style();
-        let key = ShapeKey {
-            document: editor.document_generation,
-            revision: buffer.revision(),
-            marked: buffer.marked(),
-            style: BaseStyle {
-                width: bounds.size.width,
-                font_size: text_style.font_size.to_pixels(window.rem_size()),
-                line_height: window.line_height(),
-                font: text_style.font(),
-                color: text_style.color,
-            },
+        let style = ShapeStyle {
+            width: bounds.size.width,
+            font_size: text_style.font_size.to_pixels(window.rem_size()),
+            font: text_style.font(),
+            color: text_style.color,
         };
+        let key = ShapeKey::new(
+            editor.document_generation,
+            buffer,
+            style,
+            window.line_height(),
+        );
         // Taken out for the duration of shaping, put back with the layout.
         let mut cache = self
             .editor
             .update(cx, |editor, _| std::mem::take(&mut editor.shape_cache));
-        let (map, lines) = cache.layout(key, self.editor.read(cx).buffer().text(), window);
-        let height = lines.last().map_or(px(0.), |line| line.top + line.height());
-
-        let mut layout = TextLayout {
-            bounds,
-            scroll_y,
-            map,
-            lines,
-            height,
-        };
+        let shaped = cache.layout(key.clone(), self.editor.read(cx).buffer().text(), window);
+        let mut layout = TextLayout::new(bounds, scroll_y, key, shaped);
 
         let cursor_pos = layout.position_for_offset(cursor);
         let cursor_height = layout.row_height_for_offset(cursor);

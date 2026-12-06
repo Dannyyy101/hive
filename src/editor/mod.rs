@@ -22,7 +22,7 @@ use gpui::{
 
 use self::{
     element::EditorElement,
-    layout::{ShapeCache, TextLayout},
+    layout::{ShapeCache, ShapeKey, TextLayout},
 };
 use crate::{
     buffer::{AfterReplace, Buffer, Motion},
@@ -280,27 +280,53 @@ impl Editor {
         self.change(cx, |buffer| buffer.motion(motion, extend));
     }
 
-    /// One visual row up or down, keeping the goal column. Rows may differ
-    /// in height, so the target is the row just above the cursor's top or
-    /// just below its bottom.
-    fn move_vertically(&mut self, up: bool, extend: bool, cx: &mut Context<Self>) {
-        let Some(layout) = self.layout.as_ref() else {
+    /// The last frame's layout, brought up to date first if the text
+    /// changed since (e.g. several key repeats before a redraw), so offsets
+    /// of the current text are never looked up in an older display map.
+    fn layout(&mut self, window: &mut Window) -> Option<Rc<TextLayout>> {
+        let layout = self.layout.clone()?;
+        let key = ShapeKey::new(
+            self.document_generation,
+            &self.document.buffer,
+            layout.key.style.clone(),
+            layout.key.line_height,
+        );
+        if key == layout.key {
+            return Some(layout);
+        }
+        let shaped = self
+            .shape_cache
+            .layout(key.clone(), self.document.buffer.text(), window);
+        let layout = Rc::new(TextLayout::new(layout.bounds, layout.scroll_y, key, shaped));
+        self.layout = Some(layout.clone());
+        Some(layout)
+    }
+
+    /// One visual row up or down, keeping the goal column. Above the first
+    /// row is the start of the text, below the last row its end.
+    fn move_vertically(
+        &mut self,
+        up: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = self.layout(window) else {
             return;
         };
         let cursor = self.buffer().cursor();
-        let current = layout.position_for_offset(cursor);
-        let x = self.goal_x.unwrap_or(current.x);
-        let y = if up {
-            current.y - px(1.)
+        let x = self
+            .goal_x
+            .unwrap_or_else(|| layout.position_for_offset(cursor).x);
+        let target = if up {
+            layout.row_above(cursor)
         } else {
-            current.y + layout.row_height_for_offset(cursor) + px(1.)
+            layout.row_below(cursor)
         };
-        let offset = if y < px(0.) {
-            0
-        } else if y >= layout.height {
-            self.buffer().text().len()
-        } else {
-            layout.offset_for_position(point(x, y))
+        let offset = match target {
+            Some(row) => layout.offset_for_position(point(x, (row.start + row.end) / 2.)),
+            None if up => 0,
+            None => self.buffer().text().len(),
         };
         self.change(cx, |buffer| buffer.move_to(offset, extend));
         self.goal_x = Some(x);
@@ -493,8 +519,8 @@ impl Editor {
 
     // --- Mouse -------------------------------------------------------------
 
-    fn offset_for_mouse(&self, position: Point<Pixels>) -> usize {
-        self.layout.as_ref().map_or(0, |layout| {
+    fn offset_for_mouse(&mut self, position: Point<Pixels>, window: &mut Window) -> usize {
+        self.layout(window).map_or(0, |layout| {
             layout.offset_for_position(layout.window_to_content(position))
         })
     }
@@ -507,7 +533,7 @@ impl Editor {
     ) {
         window.focus(&self.focus_handle);
         self.is_selecting = true;
-        let offset = self.offset_for_mouse(event.position);
+        let offset = self.offset_for_mouse(event.position, window);
         self.change(cx, |buffer| buffer.move_to(offset, event.modifiers.shift));
     }
 
@@ -515,9 +541,14 @@ impl Editor {
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_selecting {
-            let offset = self.offset_for_mouse(event.position);
+            let offset = self.offset_for_mouse(event.position, window);
             self.change(cx, |buffer| buffer.move_to(offset, true));
         }
     }
@@ -605,11 +636,11 @@ impl EntityInputHandler for Editor {
         &mut self,
         range_utf16: Range<usize>,
         _element_bounds: Bounds<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        let layout = self.layout.as_ref()?;
+        let layout = self.layout(window)?;
         let start = layout.content_to_window(layout.position_for_offset(range.start));
         let end = layout.content_to_window(layout.position_for_offset(range.end));
         let width = if end.y == start.y {
@@ -626,10 +657,10 @@ impl EntityInputHandler for Editor {
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        let layout = self.layout.as_ref()?;
+        let layout = self.layout(window)?;
         let offset = layout.offset_for_position(layout.window_to_content(point));
         Some(text::offset_to_utf16(self.buffer().text(), offset))
     }
@@ -672,10 +703,6 @@ impl Render for Editor {
             SelectEnd => |this, cx| this.motion(Motion::LineEnd, true, cx),
             DocumentStart => |this, cx| this.motion(Motion::DocumentStart, false, cx),
             DocumentEnd => |this, cx| this.motion(Motion::DocumentEnd, false, cx),
-            Up => |this, cx| this.move_vertically(true, false, cx),
-            Down => |this, cx| this.move_vertically(false, false, cx),
-            SelectUp => |this, cx| this.move_vertically(true, true, cx),
-            SelectDown => |this, cx| this.move_vertically(false, true, cx),
             SelectAll => |this, cx| this.change(cx, Buffer::select_all),
             Backspace => |this, cx| this.change(cx, Buffer::backspace),
             Delete => |this, cx| this.change(cx, Buffer::delete),
@@ -688,7 +715,19 @@ impl Render for Editor {
                 buffer.redo();
             }),
         });
-        let text_area = root
+        let text_area =
+            root.on_action(cx.listener(|this, _: &Up, window, cx| {
+                this.move_vertically(true, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Down, window, cx| {
+                this.move_vertically(false, false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectUp, window, cx| {
+                this.move_vertically(true, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
+                this.move_vertically(false, true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(false, window, cx)))
             .on_action(
                 cx.listener(|this, _: &FindAndReplace, window, cx| {
@@ -801,6 +840,20 @@ mod tests {
         assert_eq!(cursor(&editor, cx), 0, "above the first row: the start");
         cx.simulate_keystrokes("shift-down");
         assert_eq!(selection(&editor, cx), 0..9, "still aiming for column 5");
+    }
+
+    #[gpui::test]
+    fn moving_before_the_next_frame_uses_the_current_text(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("ab", cx);
+        move_cursor(&editor, 2, cx);
+        cx.run_until_parked();
+        // No frame between the edit and the movement, as with fast key
+        // repeat: the last frame's layout still has a single line.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.change(cx, |buffer| buffer.insert("\ncd"));
+            editor.move_vertically(true, false, window, cx);
+        });
+        assert_eq!(cursor(&editor, cx), 2, "up into the first line");
     }
 
     #[gpui::test]
