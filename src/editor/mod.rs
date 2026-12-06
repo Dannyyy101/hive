@@ -397,7 +397,17 @@ impl Editor {
     fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         f(&mut self.document.buffer);
         self.goal_x = None;
-        self.anchor = self.anchor_at_cursor();
+        // Several moves before a frame (key repeat): `self.layout` may
+        // already have been rebuilt for an earlier move and was never on
+        // screen, so the first move's anchor is kept; it still refers to
+        // what is shown.
+        let (document, revision) = (self.document_generation, self.buffer().revision());
+        self.anchor = match self.anchor.take() {
+            Some(anchor) if (anchor.document, anchor.revision) == (document, revision) => {
+                Some(anchor)
+            }
+            _ => self.anchor_at_cursor(),
+        };
         self.reveal_cursor(cx);
         self.refresh_matches(cx);
     }
