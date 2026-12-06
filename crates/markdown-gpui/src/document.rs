@@ -470,7 +470,10 @@ impl InlineBuilder {
                 self.push(&text, false)
             }
             Event::Code(code) => self.push(&code, true),
-            Event::SoftBreak => self.push(" ", false),
+            // A single newline breaks the line, as in Obsidian (whose
+            // "strict line breaks" are off by default), rather than
+            // becoming a space as in CommonMark.
+            Event::SoftBreak => self.push("\n", false),
             Event::HardBreak => self.push("\n", false),
             Event::FootnoteReference(name) => self.push(&format!("[^{name}]"), false),
             Event::Start(Tag::Strong) => self.strong += 1,
@@ -607,7 +610,7 @@ mod tests {
         assert_eq!(*level, 1);
         assert_eq!(content.plain_text(), "Hello World");
         assert_eq!(anchor, "hello-world");
-        assert_eq!(paragraph(&blocks[1]).text, "One two\nthree");
+        assert_eq!(paragraph(&blocks[1]).text, "One\ntwo\nthree");
         assert_eq!(blocks[2], Block::Rule);
     }
 
