@@ -368,6 +368,43 @@ impl Buffer {
         }
     }
 
+    /// Deletes the selection, or else from the cursor to where `motion`
+    /// would move it, e.g. the word before or after it. Runs in one
+    /// direction are one undo step, like Backspace.
+    pub fn delete_to(&mut self, motion: Motion) {
+        if !self.selection.is_empty() || self.marked.is_some() {
+            return self.replace(None, "");
+        }
+        let cursor = self.cursor();
+        let target = self.motion_target(motion, cursor);
+        if target < cursor {
+            self.edit_as(target..cursor, "", EditKind::Backspace);
+        } else if target > cursor {
+            self.edit_as(cursor..target, "", EditKind::DeleteForward);
+        }
+    }
+
+    /// Deletes the selection, or else from the cursor to `target`, as an
+    /// undo step of its own: one Cmd+Backspace (to the row's start) is
+    /// undone on its own, not together with the Backspace presses around
+    /// it.
+    pub fn delete_to_offset(&mut self, target: usize) {
+        if !self.selection.is_empty() || self.marked.is_some() {
+            return self.replace(None, "");
+        }
+        let cursor = self.cursor();
+        let target = self.clamp(target);
+        let range = cursor.min(target)..cursor.max(target);
+        if !range.is_empty() {
+            self.edit_as(range, "", EditKind::Other);
+        }
+    }
+
+    /// Where `motion` would move the cursor, without moving it.
+    pub fn motion_offset(&self, motion: Motion) -> usize {
+        self.motion_target(motion, self.cursor())
+    }
+
     /// Replaces several ranges at once (find and replace) as one undo step
     /// of its own. Ranges are offsets into the current text.
     ///
@@ -565,7 +602,13 @@ impl Buffer {
                 _ => {}
             }
         }
-        let target = match motion {
+        let target = self.motion_target(motion, cursor);
+        self.move_to(target, extend);
+    }
+
+    /// Where `motion` moves a cursor at `cursor`.
+    fn motion_target(&self, motion: Motion, cursor: usize) -> usize {
+        match motion {
             Motion::Left => self.previous_boundary(cursor),
             Motion::Right => self.next_boundary(cursor),
             Motion::WordLeft => self.previous_word_start(cursor),
@@ -574,8 +617,7 @@ impl Buffer {
             Motion::LineEnd => self.line_end(cursor),
             Motion::DocumentStart => 0,
             Motion::DocumentEnd => self.text.len(),
-        };
-        self.move_to(target, extend);
+        }
     }
 
     /// Moves the cursor to `offset`, extending the selection if asked.
@@ -805,6 +847,65 @@ mod tests {
         let mut buffer = at("ab", 0);
         buffer.backspace();
         assert_eq!(buffer.text(), "ab");
+    }
+
+    #[test]
+    fn words_are_deleted_up_to_the_word_motion() {
+        let mut buffer = at("one two  three", 14);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "one two  ");
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "one ", "spaces go with the word");
+
+        let mut buffer = at("one two", 0);
+        buffer.delete_to(Motion::WordRight);
+        assert_eq!(buffer.text(), " two");
+
+        let mut buffer = at("end\nnext", 4);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "next", "across the line break");
+    }
+
+    #[test]
+    fn deleting_to_an_offset_works_both_ways() {
+        let mut buffer = at("one two three", 8);
+        buffer.delete_to_offset(4);
+        assert_eq!((buffer.text(), buffer.cursor()), ("one three", 4));
+        buffer.delete_to_offset(100);
+        assert_eq!(buffer.text(), "one ", "clamped to the end");
+        buffer.delete_to_offset(4);
+        assert_eq!(buffer.text(), "one ", "nothing to delete");
+    }
+
+    #[test]
+    fn deleting_to_an_offset_is_its_own_undo_step() {
+        let mut buffer = at("abc def", 7);
+        buffer.backspace();
+        buffer.delete_to_offset(4);
+        buffer.backspace();
+        assert_eq!(buffer.text(), "abc");
+        buffer.undo();
+        assert_eq!(buffer.text(), "abc ");
+        buffer.undo();
+        assert_eq!(buffer.text(), "abc de", "only the row deletion");
+    }
+
+    #[test]
+    fn deleting_to_a_motion_removes_a_selection_first() {
+        let mut buffer = at("one two", 0);
+        buffer.select(1..5);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "owo");
+    }
+
+    #[test]
+    fn a_run_of_word_deletions_is_one_undo_step() {
+        let mut buffer = at("a b c", 5);
+        buffer.delete_to(Motion::WordLeft);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "a ");
+        buffer.undo();
+        assert_eq!(buffer.text(), "a b c");
     }
 
     #[test]

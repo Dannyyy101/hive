@@ -29,9 +29,14 @@ from (`cargo run -- path/to/folder`).
 | `Ctrl+F`           | Find in the open file (Enter / Shift+Enter: next / previous) |
 | `Ctrl+H`           | Find and replace (Enter in the replace field: replace, `Ctrl+Alt+Enter`: replace all; Tab switches fields) |
 | `Esc`              | Close the palette or find bar / leave the editor    |
+| `Ctrl+Backspace` / `Ctrl+Delete` | Delete the word before / after the cursor |
 
 On macOS it's `Cmd` instead of `Ctrl`, except find and replace: `Cmd+Alt+F`
-(`Cmd+H` hides the app there).
+(`Cmd+H` hides the app there), and word-wise moving and deleting, which
+use `Option`. macOS also has `Cmd+←/→` for the start / end of the visible
+row (in a wrapped paragraph: the wrap), `Cmd+↑/↓` for the start / end of
+the document (with `Shift` to select) and `Cmd+Backspace` / `Cmd+Delete`
+to delete to the row's start / end.
 
 Opening a `.typ` file shows a live preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing.
