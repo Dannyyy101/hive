@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::{
     document::{self, Block, Document},
-    links::{Target, WikiIndex},
+    links::{self, Target, WikiIndex},
     render::{BlockRenderer, OnLink},
 };
 
@@ -165,6 +165,19 @@ impl Preview {
         }
         self.document = Arc::new(document);
         cx.notify();
+    }
+
+    /// Follows `link` as if it was clicked in the preview: resolved
+    /// against the current file and the workspace's notes. For links
+    /// clicked elsewhere, e.g. in an editor showing the same text.
+    pub fn follow_link(&mut self, link: &crate::live::Link, cx: &mut Context<Self>) {
+        let current = self.source.as_ref().map_or("", |(path, _)| path.as_str());
+        let target = if link.wiki {
+            links::resolve_wiki(&link.dest, current, &self.index)
+        } else {
+            links::resolve_url(&link.dest, current)
+        };
+        self.follow(&target, cx);
     }
 
     /// Follows a clicked link.
@@ -335,12 +348,23 @@ mod tests {
             preview.follow(&Target::NewNote("New.md".into()), cx);
             preview.follow(&Target::File("b.md".into()), cx);
             preview.follow(&Target::None, cx);
+            // Links from the editor resolve like clicked ones.
+            let link = |dest: &str, wiki| crate::live::Link {
+                dest: dest.into(),
+                wiki,
+            };
+            preview.follow_link(&link("Other", true), cx);
+            preview.follow_link(&link("Missing", true), cx);
+            preview.follow_link(&link("c.md", false), cx);
         });
         assert_eq!(
             *events.borrow(),
             vec![
                 PreviewEvent::CreateNote("New.md".into()),
-                PreviewEvent::OpenFile("b.md".into())
+                PreviewEvent::OpenFile("b.md".into()),
+                PreviewEvent::OpenFile("notes/Other.md".into()),
+                PreviewEvent::CreateNote("Missing.md".into()),
+                PreviewEvent::OpenFile("c.md".into()),
             ]
         );
     }
