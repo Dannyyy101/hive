@@ -843,6 +843,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn up_and_down_move_through_soft_wrapped_rows(cx: &mut TestAppContext) {
+        let line = "word ".repeat(100);
+        let (editor, cx) = editor_with(&line, cx);
+        let (wrapped, line_height) = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            (layout.lines[0].rows() > 2, layout.lines[0].line_height)
+        });
+        assert!(wrapped, "the line wraps into several rows");
+        let row_top = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().expect("laid out");
+                layout.position_for_offset(editor.buffer().cursor()).y
+            })
+        };
+
+        cx.simulate_keystrokes("down");
+        let second_row = cursor(&editor, cx);
+        assert!(second_row > 0 && second_row < line.len());
+        assert_eq!(row_top(&editor, cx), line_height);
+        cx.simulate_keystrokes("down");
+        assert_eq!(row_top(&editor, cx), line_height * 2.);
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&editor, cx), second_row);
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&editor, cx), 0);
+    }
+
+    #[gpui::test]
     fn moving_before_the_next_frame_uses_the_current_text(cx: &mut TestAppContext) {
         let (editor, cx) = editor_with("ab", cx);
         move_cursor(&editor, 2, cx);

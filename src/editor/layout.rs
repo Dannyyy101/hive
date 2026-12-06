@@ -49,6 +49,25 @@ impl Line {
         self.line_height * self.rows() as f32
     }
 
+    /// Where `column` is shown, relative to the line's top-left. A column
+    /// at a soft wrap is shown at the start of the next row rather than
+    /// the end of the previous one (GPUI's choice). Otherwise the cursor
+    /// could never be moved onto that row with up and down: its start
+    /// would map back to the row above.
+    fn position_for_column(&self, column: usize) -> Point<Pixels> {
+        let layout = &self.shaped.unwrapped_layout;
+        let wrapped_row = self.shaped.wrap_boundaries.iter().position(|boundary| {
+            layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index == column
+        });
+        match wrapped_row {
+            Some(row) => point(px(0.), self.line_height * (row + 1) as f32),
+            None => self
+                .shaped
+                .position_for_index(column, self.line_height)
+                .unwrap_or_default(),
+        }
+    }
+
     /// Top and bottom of the line's `row`, in content coordinates.
     fn row_extent(&self, row: usize) -> Range<Pixels> {
         let top = self.top + self.line_height * row as f32;
@@ -81,10 +100,7 @@ impl TextLayout {
         let Some(line) = self.lines.get(ix) else {
             return Point::default();
         };
-        let local = line
-            .shaped
-            .position_for_index(column, line.line_height)
-            .unwrap_or_default();
+        let local = line.position_for_column(column);
         point(local.x, line.top + local.y)
     }
 
