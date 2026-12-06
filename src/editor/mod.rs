@@ -39,8 +39,8 @@ actions!(
         Delete,
         DeleteWordLeft,
         DeleteWordRight,
-        DeleteToLineStart,
-        DeleteToLineEnd,
+        DeleteToRowStart,
+        DeleteToRowEnd,
         Newline,
         Tab,
         Left,
@@ -59,6 +59,10 @@ actions!(
         End,
         SelectHome,
         SelectEnd,
+        RowStart,
+        RowEnd,
+        SelectRowStart,
+        SelectRowEnd,
         DocumentStart,
         DocumentEnd,
         SelectDocumentStart,
@@ -129,23 +133,29 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Close, ctx),
     ]);
 
-    // macOS moves by line and document with Cmd and the arrows, and
-    // deletes to the line's ends with Cmd. Elsewhere Ctrl+arrows already
-    // move by word, and Home/End cover lines.
     if cfg!(target_os = "macos") {
-        cx.bind_keys([
-            KeyBinding::new("cmd-left", Home, ctx),
-            KeyBinding::new("cmd-right", End, ctx),
-            KeyBinding::new("cmd-shift-left", SelectHome, ctx),
-            KeyBinding::new("cmd-shift-right", SelectEnd, ctx),
-            KeyBinding::new("cmd-up", DocumentStart, ctx),
-            KeyBinding::new("cmd-down", DocumentEnd, ctx),
-            KeyBinding::new("cmd-shift-up", SelectDocumentStart, ctx),
-            KeyBinding::new("cmd-shift-down", SelectDocumentEnd, ctx),
-            KeyBinding::new("cmd-backspace", DeleteToLineStart, ctx),
-            KeyBinding::new("cmd-delete", DeleteToLineEnd, ctx),
-        ]);
+        cx.bind_keys(mac_bindings());
     }
+}
+
+/// macOS moves through visual rows and the document with Cmd and the
+/// arrows, and deletes to a row's ends with Cmd. Elsewhere Ctrl+arrows
+/// already move by word, and Home/End cover lines. A function of its own
+/// so tests can bind them on every platform.
+fn mac_bindings() -> Vec<KeyBinding> {
+    let ctx = Some(KEY_CONTEXT);
+    vec![
+        KeyBinding::new("cmd-left", RowStart, ctx),
+        KeyBinding::new("cmd-right", RowEnd, ctx),
+        KeyBinding::new("cmd-shift-left", SelectRowStart, ctx),
+        KeyBinding::new("cmd-shift-right", SelectRowEnd, ctx),
+        KeyBinding::new("cmd-up", DocumentStart, ctx),
+        KeyBinding::new("cmd-down", DocumentEnd, ctx),
+        KeyBinding::new("cmd-shift-up", SelectDocumentStart, ctx),
+        KeyBinding::new("cmd-shift-down", SelectDocumentEnd, ctx),
+        KeyBinding::new("cmd-backspace", DeleteToRowStart, ctx),
+        KeyBinding::new("cmd-delete", DeleteToRowEnd, ctx),
+    ]
 }
 
 pub enum EditorEvent {
@@ -358,6 +368,54 @@ impl Editor {
         };
         self.change(cx, |buffer| buffer.move_to(offset, extend));
         self.goal_x = Some(x);
+    }
+
+    /// To the start or end of the visual row the cursor is in (Cmd+←/→ on
+    /// macOS): in a soft-wrapped paragraph that's the wrap, not the line
+    /// break.
+    fn move_in_row(
+        &mut self,
+        to_end: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = self.layout(window) else {
+            return;
+        };
+        let row = layout.row_range(self.buffer().cursor());
+        let target = if to_end { row.end } else { row.start };
+        self.change(cx, |buffer| buffer.move_to(target, extend));
+    }
+
+    /// Deletes to the start or end of the cursor's visual row (Cmd+Backspace
+    /// and Cmd+Delete on macOS), as an undo step of its own. Already at
+    /// the row's edge, it takes the line break there, or else the row
+    /// before (backwards) or the wrap's space (forwards).
+    fn delete_in_row(&mut self, to_end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout(window) else {
+            return;
+        };
+        let buffer = self.buffer();
+        let cursor = buffer.cursor();
+        let row = layout.row_range(cursor);
+        let target = if to_end {
+            if row.end > cursor {
+                row.end
+            } else {
+                buffer.motion_offset(Motion::Right)
+            }
+        } else if row.start < cursor {
+            row.start
+        } else {
+            let before = buffer.motion_offset(Motion::Left);
+            if buffer.text()[before..cursor].contains('\n') {
+                before
+            } else {
+                layout.row_range(before).start
+            }
+        };
+        self.change(cx, |buffer| buffer.delete_to_offset(target));
     }
 
     // --- Clipboard -----------------------------------------------------------
@@ -738,8 +796,6 @@ impl Render for Editor {
             Delete => |this, cx| this.change(cx, Buffer::delete),
             DeleteWordLeft => |this, cx| this.change(cx, |b| b.delete_to(Motion::WordLeft)),
             DeleteWordRight => |this, cx| this.change(cx, |b| b.delete_to(Motion::WordRight)),
-            DeleteToLineStart => |this, cx| this.change(cx, |b| b.delete_to(Motion::LineStart)),
-            DeleteToLineEnd => |this, cx| this.change(cx, |b| b.delete_to(Motion::LineEnd)),
             Newline => |this, cx| this.change(cx, |buffer| buffer.insert("\n")),
             Tab => |this, cx| this.change(cx, |buffer| buffer.insert(INDENT)),
             Undo => |this, cx| this.change(cx, |buffer| {
@@ -761,6 +817,26 @@ impl Render for Editor {
             }))
             .on_action(cx.listener(|this, _: &SelectDown, window, cx| {
                 this.move_vertically(false, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RowStart, window, cx| {
+                this.move_in_row(false, false, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &RowEnd, window, cx| {
+                    this.move_in_row(true, false, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &SelectRowStart, window, cx| {
+                this.move_in_row(false, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectRowEnd, window, cx| {
+                this.move_in_row(true, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteToRowStart, window, cx| {
+                this.delete_in_row(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &DeleteToRowEnd, window, cx| {
+                this.delete_in_row(true, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(false, window, cx)))
             .on_action(
@@ -872,10 +948,19 @@ mod tests {
         assert_eq!(text(&editor, cx), "one ");
     }
 
-    #[cfg(target_os = "macos")]
+    /// Like [`editor_with`], with the macOS bindings, on any platform.
+    fn mac_editor_with<'a>(
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        let (editor, cx) = editor_with(text, cx);
+        cx.update(|_, cx| cx.bind_keys(mac_bindings()));
+        (editor, cx)
+    }
+
     #[gpui::test]
     fn cmd_with_arrows_and_backspace_works_on_lines(cx: &mut TestAppContext) {
-        let (editor, cx) = editor_with("first line\nsecond line", cx);
+        let (editor, cx) = mac_editor_with("first line\nsecond line", cx);
         move_cursor(&editor, 15, cx);
         cx.simulate_keystrokes("cmd-left");
         assert_eq!(cursor(&editor, cx), 11, "start of the line");
@@ -891,8 +976,57 @@ mod tests {
 
         cx.simulate_keystrokes("cmd-backspace");
         assert_eq!(text(&editor, cx), "first line\n");
+        cx.simulate_keystrokes("cmd-backspace");
+        assert_eq!(text(&editor, cx), "first line", "at the start: the break");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(text(&editor, cx), "first line\n", "one step per deletion");
         cx.simulate_keystrokes("cmd-z");
         assert_eq!(text(&editor, cx), "first line\nsecond line");
+    }
+
+    #[gpui::test]
+    fn cmd_with_arrows_and_backspace_works_on_visual_rows(cx: &mut TestAppContext) {
+        let line = "word ".repeat(100);
+        let (editor, cx) = mac_editor_with(&line, cx);
+        cx.simulate_keystrokes("down");
+        let second_row = cursor(&editor, cx);
+        assert!(second_row > 0, "the line wraps");
+        let row_top = |editor: &Entity<Editor>, offset: usize, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().expect("laid out");
+                layout.position_for_offset(offset).y
+            })
+        };
+        let second_row_top = row_top(&editor, second_row, cx);
+
+        move_cursor(&editor, second_row + 7, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-left");
+        assert_eq!(
+            cursor(&editor, cx),
+            second_row,
+            "the wrap, not the line start"
+        );
+        cx.simulate_keystrokes("cmd-right");
+        let row_end = cursor(&editor, cx);
+        assert!(row_end > second_row + 7);
+        assert_eq!(
+            row_top(&editor, row_end, cx),
+            second_row_top,
+            "still on that row"
+        );
+        assert_eq!(
+            &line[row_end..row_end + 1],
+            " ",
+            "before the space it wrapped at"
+        );
+
+        move_cursor(&editor, second_row + 7, cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-backspace");
+        let after = text(&editor, cx);
+        assert_eq!(after.len(), line.len() - 7, "only the row up to the cursor");
+        assert_eq!(after[..second_row], line[..second_row]);
     }
 
     #[gpui::test]

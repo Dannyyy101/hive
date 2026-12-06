@@ -369,25 +369,40 @@ impl Buffer {
     }
 
     /// Deletes the selection, or else from the cursor to where `motion`
-    /// would move it: the word before or after it, or the rest of the line.
-    /// At a line's start or end, line deletion takes the line break
-    /// instead. Runs in one direction are one undo step, like Backspace.
+    /// would move it, e.g. the word before or after it. Runs in one
+    /// direction are one undo step, like Backspace.
     pub fn delete_to(&mut self, motion: Motion) {
         if !self.selection.is_empty() || self.marked.is_some() {
             return self.replace(None, "");
         }
         let cursor = self.cursor();
-        let target = match self.motion_target(motion, cursor) {
-            target if target != cursor => target,
-            _ if motion == Motion::LineStart => self.previous_boundary(cursor),
-            _ if motion == Motion::LineEnd => self.next_boundary(cursor),
-            target => target,
-        };
+        let target = self.motion_target(motion, cursor);
         if target < cursor {
             self.edit_as(target..cursor, "", EditKind::Backspace);
         } else if target > cursor {
             self.edit_as(cursor..target, "", EditKind::DeleteForward);
         }
+    }
+
+    /// Deletes the selection, or else from the cursor to `target`, as an
+    /// undo step of its own: one Cmd+Backspace (to the row's start) is
+    /// undone on its own, not together with the Backspace presses around
+    /// it.
+    pub fn delete_to_offset(&mut self, target: usize) {
+        if !self.selection.is_empty() || self.marked.is_some() {
+            return self.replace(None, "");
+        }
+        let cursor = self.cursor();
+        let target = self.clamp(target);
+        let range = cursor.min(target)..cursor.max(target);
+        if !range.is_empty() {
+            self.edit_as(range, "", EditKind::Other);
+        }
+    }
+
+    /// Where `motion` would move the cursor, without moving it.
+    pub fn motion_offset(&self, motion: Motion) -> usize {
+        self.motion_target(motion, self.cursor())
     }
 
     /// Replaces several ranges at once (find and replace) as one undo step
@@ -852,22 +867,27 @@ mod tests {
     }
 
     #[test]
-    fn line_deletion_takes_the_break_at_the_edge() {
-        let mut buffer = at("ab\ncd ef", 7);
-        buffer.delete_to(Motion::LineStart);
-        assert_eq!((buffer.text(), buffer.cursor()), ("ab\nf", 3));
-        buffer.delete_to(Motion::LineStart);
-        assert_eq!(buffer.text(), "abf", "at the start: the break");
+    fn deleting_to_an_offset_works_both_ways() {
+        let mut buffer = at("one two three", 8);
+        buffer.delete_to_offset(4);
+        assert_eq!((buffer.text(), buffer.cursor()), ("one three", 4));
+        buffer.delete_to_offset(100);
+        assert_eq!(buffer.text(), "one ", "clamped to the end");
+        buffer.delete_to_offset(4);
+        assert_eq!(buffer.text(), "one ", "nothing to delete");
+    }
 
-        let mut buffer = at("ab\ncd", 1);
-        buffer.delete_to(Motion::LineEnd);
-        assert_eq!(buffer.text(), "a\ncd");
-        buffer.delete_to(Motion::LineEnd);
-        assert_eq!(buffer.text(), "acd");
-
-        let mut buffer = at("ab", 0);
-        buffer.delete_to(Motion::LineStart);
-        assert_eq!(buffer.text(), "ab", "nothing before the start");
+    #[test]
+    fn deleting_to_an_offset_is_its_own_undo_step() {
+        let mut buffer = at("abc def", 7);
+        buffer.backspace();
+        buffer.delete_to_offset(4);
+        buffer.backspace();
+        assert_eq!(buffer.text(), "abc");
+        buffer.undo();
+        assert_eq!(buffer.text(), "abc ");
+        buffer.undo();
+        assert_eq!(buffer.text(), "abc de", "only the row deletion");
     }
 
     #[test]

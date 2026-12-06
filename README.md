@@ -33,9 +33,10 @@ from (`cargo run -- path/to/folder`).
 
 On macOS it's `Cmd` instead of `Ctrl`, except find and replace: `Cmd+Alt+F`
 (`Cmd+H` hides the app there), and word-wise moving and deleting, which
-use `Option`. macOS also has `Cmd+←/→` for the start / end of the line,
-`Cmd+↑/↓` for the start / end of the document (with `Shift` to select)
-and `Cmd+Backspace` / `Cmd+Delete` to delete to the line's start / end.
+use `Option`. macOS also has `Cmd+←/→` for the start / end of the visible
+row (in a wrapped paragraph: the wrap), `Cmd+↑/↓` for the start / end of
+the document (with `Shift` to select) and `Cmd+Backspace` / `Cmd+Delete`
+to delete to the row's start / end.
 
 Opening a `.typ` file shows a live preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing.

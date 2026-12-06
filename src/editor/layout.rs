@@ -55,17 +55,23 @@ impl Line {
     /// could never be moved onto that row with up and down: its start
     /// would map back to the row above.
     fn position_for_column(&self, column: usize) -> Point<Pixels> {
-        let layout = &self.shaped.unwrapped_layout;
-        let wrapped_row = self.shaped.wrap_boundaries.iter().position(|boundary| {
-            layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index == column
-        });
-        match wrapped_row {
+        match self.row_starts().position(|start| start == column) {
             Some(row) => point(px(0.), self.line_height * (row + 1) as f32),
             None => self
                 .shaped
                 .position_for_index(column, self.line_height)
                 .unwrap_or_default(),
         }
+    }
+
+    /// The columns where the line's rows after the first start (its soft
+    /// wraps).
+    fn row_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        let layout = &self.shaped.unwrapped_layout;
+        self.shaped
+            .wrap_boundaries
+            .iter()
+            .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index)
     }
 
     /// Top and bottom of the line's `row`, in content coordinates.
@@ -132,6 +138,29 @@ impl TextLayout {
         } else {
             Some(self.lines.get(ix + 1)?.row_extent(0))
         }
+    }
+
+    /// The source range of the visual row `offset` is shown in. A row that
+    /// ends at a soft wrap ends before its last character (usually the
+    /// space the line wrapped at): the offset after it is shown at the
+    /// start of the next row.
+    pub fn row_range(&self, offset: usize) -> Range<usize> {
+        let (ix, row) = self.row_for_offset(offset);
+        let (Some(line), Some(display)) = (self.lines.get(ix), self.map.lines().get(ix)) else {
+            return offset..offset;
+        };
+        let starts: Vec<usize> = line.row_starts().collect();
+        let start = if row == 0 { 0 } else { starts[row - 1] };
+        let end = match starts.get(row) {
+            Some(&next) => display.text[..next]
+                .char_indices()
+                .next_back()
+                .map_or(next, |(last, _)| last)
+                .max(start),
+            None => display.text.len(),
+        };
+        let source = |column| self.map.to_source(DisplayPoint { line: ix, column });
+        source(start)..source(end)
     }
 
     /// The display line and the row within it that `offset` is shown in.
