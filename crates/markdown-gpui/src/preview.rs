@@ -18,9 +18,11 @@ use crate::{
 /// read.
 const PADDING: f32 = 24.;
 const MAX_WIDTH: f32 = 760.;
-/// Space between top-level blocks; more above headings.
+/// Space below each top-level block, and extra space above headings. An
+/// item's size depends only on its own block, never on its position:
+/// the list keeps the sizes of items whose block didn't change.
 const SPACING: f32 = 12.;
-const HEADING_SPACING: f32 = 24.;
+const ABOVE_HEADING: f32 = 12.;
 
 /// Colors as `0xRRGGBB`. There are deliberately no defaults: the app
 /// passes its theme.
@@ -232,7 +234,6 @@ impl Render for Preview {
         });
         let document = self.document.clone();
         let root_path = self.root.clone();
-        let last = document.blocks.len() - 1;
         root.child(
             list(self.list.clone(), move |ix, window, _| {
                 let Some(block) = document.blocks.get(ix) else {
@@ -241,24 +242,23 @@ impl Render for Preview {
                 let font = window.text_style().font();
                 let mut renderer = BlockRenderer::new(colors, &root_path, font, on_link.clone());
                 let element = renderer.block(block, rgb(colors.text).into(), 0);
-                let top = match (ix, block) {
-                    (0, _) => PADDING,
-                    (_, Block::Heading { .. }) => HEADING_SPACING,
-                    _ => SPACING,
-                };
                 div()
                     .id(ix)
                     .w_full()
                     .flex()
                     .justify_center()
                     .px(px(PADDING))
-                    .pt(px(top))
-                    .when(ix == last, |item| item.pb(px(PADDING)))
+                    .when(matches!(block, Block::Heading { .. }), |item| {
+                        item.pt(px(ABOVE_HEADING))
+                    })
+                    .pb(px(SPACING))
                     .child(div().w_full().max_w(px(MAX_WIDTH)).child(element))
                     .into_any_element()
             })
             .flex_1()
-            .size_full(),
+            .size_full()
+            .pt(px(PADDING))
+            .pb(px(PADDING - SPACING)),
         )
     }
 }
