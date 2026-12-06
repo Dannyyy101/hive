@@ -19,7 +19,7 @@ use markdown_gpui::{Preview as MarkdownPreview, PreviewEvent};
 use typst_gpui::Preview;
 
 use crate::{
-    editor::{Editor, EditorEvent},
+    editor::{Editor, EditorEvent, Link, LinkKind},
     module::{self, BackToComb, Detail, Icon, Module},
     project::{DiskChange, Document, FileError, Project, RelPath, SaveMode},
     theme, ui_text,
@@ -59,6 +59,9 @@ pub struct Notes {
     known_files: Option<BTreeSet<String>>,
     /// Listing the workspace's files for the Markdown preview.
     listing: Option<Task<()>>,
+    /// A link Cmd/Ctrl+clicked in the editor while the files were being
+    /// listed, followed once the preview has them.
+    pending_link: Option<markdown_gpui::live::Link>,
     /// File whose next save may overwrite changes made outside of Hive:
     /// the user was warned once and saved again.
     confirm_overwrite: Option<RelPath>,
@@ -75,8 +78,9 @@ impl Notes {
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
         let markdown = cx.new(|_| MarkdownPreview::new(root.clone(), theme::markdown_colors()));
         let subscriptions = vec![
-            cx.subscribe_in(&editor, window, |_, _, event, window, cx| match event {
+            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Close => window.dispatch_action(Box::new(BackToComb), cx),
+                EditorEvent::FollowLink(link) => this.follow_link(link, cx),
             }),
             // The header shows the file name and unsaved state; the preview
             // follows the text.
@@ -107,6 +111,7 @@ impl Notes {
             files_stale: true,
             known_files: None,
             listing: None,
+            pending_link: None,
             confirm_overwrite: None,
             watcher: None,
             _subscriptions: subscriptions,
@@ -181,9 +186,30 @@ impl Notes {
                     this.markdown
                         .update(cx, |preview, cx| preview.set_files(files, cx));
                 }
+                if let Some(link) = this.pending_link.take() {
+                    this.markdown
+                        .update(cx, |preview, cx| preview.follow_link(&link, cx));
+                }
             })
             .ok();
         }));
+    }
+
+    /// Follows a link clicked in the editor, resolved like a click in the
+    /// Markdown preview, which knows the workspace's notes. While the
+    /// files are being listed it waits for them, so a wiki link to a note
+    /// that was just added doesn't create a duplicate.
+    fn follow_link(&mut self, link: &Link, cx: &mut Context<Self>) {
+        let link = markdown_gpui::live::Link {
+            dest: link.dest.clone(),
+            wiki: link.kind == LinkKind::Wiki,
+        };
+        if self.listing.is_some() {
+            self.pending_link = Some(link);
+            return;
+        }
+        self.markdown
+            .update(cx, |preview, cx| preview.follow_link(&link, cx));
     }
 
     fn notify_user(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {

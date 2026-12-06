@@ -10,7 +10,7 @@ use gpui::{
 
 use super::{
     Editor,
-    layout::{ShapeKey, ShapeStyle, TextLayout},
+    layout::{ShapeStyle, TextLayout},
 };
 use crate::theme;
 
@@ -83,17 +83,20 @@ impl Element for EditorElement {
             font: text_style.font(),
             color: text_style.color,
         };
-        let key = ShapeKey::new(
-            editor.document_generation,
-            buffer,
-            style,
-            window.line_height(),
+        let line_height = window.line_height();
+        // The cache is taken out for the duration of shaping and put back
+        // with the layout.
+        let (key, decorations, mut cache) = self.editor.update(cx, |editor, _| {
+            let key = editor.shape_key(style, line_height);
+            let cache = std::mem::take(&mut editor.shape_cache);
+            (key, editor.decorations.clone(), cache)
+        });
+        let shaped = cache.layout(
+            key.clone(),
+            self.editor.read(cx).buffer().text(),
+            &decorations,
+            window,
         );
-        // Taken out for the duration of shaping, put back with the layout.
-        let mut cache = self
-            .editor
-            .update(cx, |editor, _| std::mem::take(&mut editor.shape_cache));
-        let shaped = cache.layout(key.clone(), self.editor.read(cx).buffer().text(), window);
         let mut layout = TextLayout::new(bounds, scroll_y, key, shaped);
 
         let cursor_pos = layout.position_for_offset(cursor);
@@ -192,6 +195,14 @@ impl Element for EditorElement {
                 let origin = layout.content_to_window(point(px(0.), line.top));
                 if origin.y + line.height() < bounds.top() || origin.y > bounds.bottom() {
                     continue;
+                }
+                if line.rule {
+                    // Like the preview's rule: a hairline through the row.
+                    let y = origin.y + (line.height() / 2.).floor();
+                    window.paint_quad(fill(
+                        Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(1.))),
+                        rgb(theme::BORDER),
+                    ));
                 }
                 line.shaped
                     .paint(origin, line.line_height, TextAlign::Left, None, window, cx)
