@@ -5,6 +5,24 @@
 Desktop app in Rust, built on [GPUI](https://www.gpui.rs/) — the UI framework
 Zed is written in.
 
+## Download
+
+Builds for Windows, macOS (Apple Silicon and Intel) and Linux are attached
+to each [release](https://github.com/Dannyyy101/hive/releases). They aren't
+signed yet, so the system warns the first time you open them:
+
+- **macOS:** open `Hive.app`, confirm the warning, then go to *System
+  Settings → Privacy & Security* and click *Open Anyway*. Alternatively,
+  run `xattr -dr com.apple.quarantine Hive.app` once.
+- **Windows:** in the SmartScreen dialog, click *More info → Run anyway*.
+- **Linux:** needs the runtime libraries listed under Requirements (Wayland
+  or X11, xkbcommon, fontconfig, a Vulkan driver).
+
+For now, start Hive with the folder to work in (#49):
+`open Hive.app --args ~/Notes`, `hive.exe C:\Notes` or `./hive ~/Notes`.
+
+How releases are made: [docs/releasing.md](docs/releasing.md).
+
 ## Requirements
 
 - Latest stable Rust (GPUI is pre-1.0 and tracks stable; `rust-toolchain.toml`
@@ -89,6 +107,7 @@ incremental.
 | `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock), `hive.icns` (macOS app bundle) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
 | `src/dock_icon.rs` | Sets the Dock icon on macOS at startup              |
 | `build.rs`      | Embeds the icon into the Windows executable        |
+| `packaging/`    | Release archives, macOS bundle, license notices and changelog scripts (`docs/releasing.md`) |
 
 GPUI notes: UI is a tree of `div()` elements styled with a Tailwind-like API.
 State lives in entities (`cx.new`), and a view is an entity implementing
