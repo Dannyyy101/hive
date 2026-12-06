@@ -1,0 +1,367 @@
+//! Shaping the display map's lines and mapping between offsets and
+//! positions on screen.
+
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher as _},
+    ops::Range,
+    rc::Rc,
+};
+
+use gpui::{
+    Bounds, Font, Hsla, PaintQuad, Pixels, Point, Rgba, SharedString, TextRun, UnderlineStyle,
+    Window, WrappedLine, fill, point, px,
+};
+
+use super::display_map::{DisplayMap, DisplayPoint, Run};
+use crate::buffer::Buffer;
+
+/// The shaped text of one frame plus where it sits on screen.
+pub(super) struct TextLayout {
+    /// The visible text area, in window coordinates.
+    pub bounds: Bounds<Pixels>,
+    pub scroll_y: Pixels,
+    /// The text and style this layout was built for. Offsets from any
+    /// other revision of the text must not be looked up in it; see
+    /// `Editor::layout`.
+    pub key: ShapeKey,
+    pub map: Rc<DisplayMap>,
+    /// One entry per display line, in the same order; never empty.
+    pub lines: Rc<Vec<Line>>,
+    /// Height of all lines together.
+    pub height: Pixels,
+}
+
+pub(super) struct Line {
+    /// Distance from the top of the content.
+    pub top: Pixels,
+    /// Height of each of the line's rows.
+    pub line_height: Pixels,
+    pub shaped: WrappedLine,
+}
+
+impl Line {
+    pub fn rows(&self) -> usize {
+        self.shaped.wrap_boundaries().len() + 1
+    }
+
+    pub fn height(&self) -> Pixels {
+        self.line_height * self.rows() as f32
+    }
+
+    /// Where `column` is shown, relative to the line's top-left. A column
+    /// at a soft wrap is shown at the start of the next row rather than
+    /// the end of the previous one (GPUI's choice). Otherwise the cursor
+    /// could never be moved onto that row with up and down: its start
+    /// would map back to the row above.
+    fn position_for_column(&self, column: usize) -> Point<Pixels> {
+        let layout = &self.shaped.unwrapped_layout;
+        let wrapped_row = self.shaped.wrap_boundaries.iter().position(|boundary| {
+            layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index == column
+        });
+        match wrapped_row {
+            Some(row) => point(px(0.), self.line_height * (row + 1) as f32),
+            None => self
+                .shaped
+                .position_for_index(column, self.line_height)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Top and bottom of the line's `row`, in content coordinates.
+    fn row_extent(&self, row: usize) -> Range<Pixels> {
+        let top = self.top + self.line_height * row as f32;
+        top..top + self.line_height
+    }
+}
+
+impl TextLayout {
+    pub fn new(
+        bounds: Bounds<Pixels>,
+        scroll_y: Pixels,
+        key: ShapeKey,
+        (map, lines): (Rc<DisplayMap>, Rc<Vec<Line>>),
+    ) -> Self {
+        let height = lines.last().map_or(px(0.), |line| line.top + line.height());
+        Self {
+            bounds,
+            scroll_y,
+            key,
+            map,
+            lines,
+            height,
+        }
+    }
+
+    /// Top-left of the character at the source `offset`, in content
+    /// coordinates.
+    pub fn position_for_offset(&self, offset: usize) -> Point<Pixels> {
+        let DisplayPoint { line: ix, column } = self.map.to_display(offset);
+        let Some(line) = self.lines.get(ix) else {
+            return Point::default();
+        };
+        let local = line.position_for_column(column);
+        point(local.x, line.top + local.y)
+    }
+
+    /// Height of the row the source `offset` is shown in.
+    pub fn row_height_for_offset(&self, offset: usize) -> Pixels {
+        let ix = self.map.to_display(offset).line;
+        self.lines.get(ix).map_or(px(0.), |line| line.line_height)
+    }
+
+    /// The vertical extent of the row just above the one `offset` is shown
+    /// in; `None` in the first row.
+    pub fn row_above(&self, offset: usize) -> Option<Range<Pixels>> {
+        let (ix, row) = self.row_for_offset(offset);
+        if row > 0 {
+            Some(self.lines[ix].row_extent(row - 1))
+        } else {
+            let line = self.lines.get(ix.checked_sub(1)?)?;
+            Some(line.row_extent(line.rows() - 1))
+        }
+    }
+
+    /// The vertical extent of the row just below the one `offset` is shown
+    /// in; `None` in the last row.
+    pub fn row_below(&self, offset: usize) -> Option<Range<Pixels>> {
+        let (ix, row) = self.row_for_offset(offset);
+        let line = self.lines.get(ix)?;
+        if row + 1 < line.rows() {
+            Some(line.row_extent(row + 1))
+        } else {
+            Some(self.lines.get(ix + 1)?.row_extent(0))
+        }
+    }
+
+    /// The display line and the row within it that `offset` is shown in.
+    fn row_for_offset(&self, offset: usize) -> (usize, usize) {
+        let ix = self.map.to_display(offset).line;
+        let Some(line) = self.lines.get(ix) else {
+            return (ix, 0);
+        };
+        let y = self.position_for_offset(offset).y - line.top;
+        let row = (y / line.line_height).round() as usize;
+        (ix, row.min(line.rows() - 1))
+    }
+
+    /// Closest source offset to `position`, in content coordinates.
+    pub fn offset_for_position(&self, position: Point<Pixels>) -> usize {
+        let ix = self
+            .lines
+            .partition_point(|line| line.top <= position.y)
+            .saturating_sub(1);
+        let Some(line) = self.lines.get(ix) else {
+            return 0;
+        };
+        let local = point(
+            position.x.max(px(0.)),
+            (position.y - line.top)
+                .max(px(0.))
+                .min(line.height() - px(1.)),
+        );
+        let (Ok(column) | Err(column)) = line
+            .shaped
+            .closest_index_for_position(local, line.line_height);
+        self.map.to_source(DisplayPoint { line: ix, column })
+    }
+
+    pub fn content_to_window(&self, p: Point<Pixels>) -> Point<Pixels> {
+        point(
+            self.bounds.left() + p.x,
+            self.bounds.top() + p.y - self.scroll_y,
+        )
+    }
+
+    pub fn window_to_content(&self, p: Point<Pixels>) -> Point<Pixels> {
+        point(
+            p.x - self.bounds.left(),
+            p.y - self.bounds.top() + self.scroll_y,
+        )
+    }
+
+    /// Rectangles covering the source `range`: the first row from its
+    /// start to the right edge, full rows in between, the last row from
+    /// the left edge to its end.
+    pub fn range_quads(&self, range: &Range<usize>, color: Rgba, quads: &mut Vec<PaintQuad>) {
+        let start = self.position_for_offset(range.start);
+        let end = self.position_for_offset(range.end);
+        let start_bottom = start.y + self.row_height_for_offset(range.start);
+        let end_bottom = end.y + self.row_height_for_offset(range.end);
+        let width = self.bounds.size.width;
+        let mut rect = |from: Point<Pixels>, to: Point<Pixels>| {
+            quads.push(fill(
+                Bounds::from_corners(self.content_to_window(from), self.content_to_window(to)),
+                color,
+            ));
+        };
+        if start.y == end.y {
+            rect(start, point(end.x, end_bottom));
+        } else {
+            rect(start, point(width, start_bottom));
+            if end.y > start_bottom {
+                rect(point(px(0.), start_bottom), point(width, end.y));
+            }
+            rect(point(px(0.), end.y), point(end.x, end_bottom));
+        }
+    }
+}
+
+// --- Shaping cache ---------------------------------------------------------------
+
+/// Everything a frame's display map and line positions depend on.
+#[derive(Clone, PartialEq)]
+pub(super) struct ShapeKey {
+    /// Which document the text belongs to; revisions restart per document.
+    pub document: u64,
+    pub revision: u64,
+    pub marked: Option<Range<usize>>,
+    pub style: ShapeStyle,
+    pub line_height: Pixels,
+}
+
+impl ShapeKey {
+    /// The key for `buffer`'s current text, shown as document `document`.
+    pub fn new(document: u64, buffer: &Buffer, style: ShapeStyle, line_height: Pixels) -> Self {
+        Self {
+            document,
+            revision: buffer.revision(),
+            marked: buffer.marked(),
+            style,
+            line_height,
+        }
+    }
+}
+
+/// The editor's text style and width: everything shaping depends on
+/// besides a line's own text and runs. Shaped lines are only reused while
+/// it stays the same.
+#[derive(Clone, PartialEq)]
+pub(super) struct ShapeStyle {
+    pub width: Pixels,
+    pub font_size: Pixels,
+    pub font: Font,
+    pub color: Hsla,
+}
+
+/// A shaped display line, with the text and runs it was shaped from.
+struct Shaped {
+    text: String,
+    runs: Vec<Run>,
+    line: WrappedLine,
+}
+
+/// The cache key for a display line: a hash of its text and runs, so
+/// looking a line up allocates nothing. Hits are confirmed against the
+/// stored text and runs.
+fn text_hash(text: &str, runs: &[Run]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    runs.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The display map and shaped lines kept across frames: a frame that only
+/// blinks, scrolls or moves the cursor shapes nothing, and an edit
+/// reshapes only the lines whose display text or style changed.
+#[derive(Default)]
+pub(super) struct ShapeCache {
+    key: Option<ShapeKey>,
+    map: Rc<DisplayMap>,
+    lines: Rc<Vec<Line>>,
+    /// Shaped lines for the current [`ShapeStyle`], by [`text_hash`].
+    by_text: HashMap<u64, Shaped>,
+}
+
+impl ShapeCache {
+    /// The display map for `text` and its shaped lines.
+    pub fn layout(
+        &mut self,
+        key: ShapeKey,
+        text: &str,
+        window: &mut Window,
+    ) -> (Rc<DisplayMap>, Rc<Vec<Line>>) {
+        if self.key.as_ref() == Some(&key) {
+            return (self.map.clone(), self.lines.clone());
+        }
+        let same_style = self.key.as_ref().is_some_and(|old| old.style == key.style);
+        // Only lines still present survive into the new map.
+        let mut previous = if same_style {
+            std::mem::take(&mut self.by_text)
+        } else {
+            HashMap::new()
+        };
+        let mut by_text = HashMap::with_capacity(previous.len());
+
+        let map = DisplayMap::new(text, key.marked.clone());
+        let mut lines = Vec::with_capacity(map.lines().len());
+        let mut top = px(0.);
+        for display in map.lines() {
+            let (text, runs) = (&display.text, &display.runs);
+            let hash = text_hash(text, runs);
+            let is_hit = |shaped: &Shaped| shaped.text == *text && shaped.runs == *runs;
+            let shaped = if let Some(shaped) = by_text.get(&hash).filter(|s| is_hit(s)) {
+                WrappedLine::clone(&shaped.line)
+            } else {
+                let line = previous
+                    .remove(&hash)
+                    .filter(is_hit)
+                    .map(|shaped| shaped.line)
+                    .unwrap_or_else(|| shape(text, runs, &key.style, window));
+                // On a hash collision the later line wins; the earlier
+                // one is just shaped again next time.
+                let shaped = Shaped {
+                    text: text.clone(),
+                    runs: runs.clone(),
+                    line: line.clone(),
+                };
+                by_text.insert(hash, shaped);
+                line
+            };
+            let line = Line {
+                top,
+                line_height: key.line_height,
+                shaped,
+            };
+            top += line.height();
+            lines.push(line);
+        }
+
+        self.key = Some(key);
+        self.by_text = by_text;
+        self.map = Rc::new(map);
+        self.lines = Rc::new(lines);
+        (self.map.clone(), self.lines.clone())
+    }
+}
+
+/// Shapes one display line (no `\n`), soft-wrapped to the style's width.
+fn shape(text: &str, runs: &[Run], style: &ShapeStyle, window: &mut Window) -> WrappedLine {
+    let runs: Vec<TextRun> = runs
+        .iter()
+        .map(|run| TextRun {
+            len: run.len,
+            font: style.font.clone(),
+            color: style.color,
+            background_color: None,
+            underline: run.style.underline.then_some(UnderlineStyle {
+                color: Some(style.color),
+                thickness: px(1.),
+                wavy: false,
+            }),
+            strikethrough: None,
+        })
+        .collect();
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(text.to_string()),
+            style.font_size,
+            &runs,
+            Some(style.width),
+            None,
+        )
+        .ok()
+        .and_then(|lines| lines.into_iter().next())
+        .unwrap_or_default()
+}
