@@ -428,7 +428,9 @@ impl Editor {
     }
 
     /// One visual row up or down, keeping the goal column. Above the first
-    /// row is the start of the text, below the last row its end.
+    /// row is the start of the text, below the last row its end. A widget
+    /// counts as one row: the cursor enters it at the side it comes from,
+    /// which opens it, so no widget is skipped unseen.
     fn move_vertically(
         &mut self,
         up: bool,
@@ -449,7 +451,14 @@ impl Editor {
             layout.row_below(cursor)
         };
         let offset = match target {
-            Some(row) => layout.offset_for_position(point(x, (row.start + row.end) / 2.)),
+            Some(row) => {
+                let middle = (row.start + row.end) / 2.;
+                match layout.widget_at(middle) {
+                    Some(widget) if up => widget.end,
+                    Some(widget) => widget.start,
+                    None => layout.offset_for_position(point(x, middle)),
+                }
+            }
             None if up => 0,
             None => self.buffer().text().len(),
         };
@@ -1271,9 +1280,9 @@ mod tests {
         assert_eq!(shown_line(&editor, 0, cx), "ab *c*");
     }
 
-    /// A note with a code block on lines 2 to 4 (offsets 7..20).
+    /// A note with a code block on lines 2 to 4 (offsets 7..19).
     const CODE: &str = "intro\n\n```\ncode\n```\n\nend";
-    const CODE_BLOCK: Range<usize> = 7..20;
+    const CODE_BLOCK: Range<usize> = 7..19;
 
     /// Whether display line `ix` is a widget, and its height.
     fn widget_line(
@@ -1309,6 +1318,31 @@ mod tests {
         assert_eq!(cursor(&editor, cx), CODE_BLOCK.start, "at its start");
         assert_eq!(widget_line(&editor, 2, cx), None);
         assert_eq!(shown_line(&editor, 2, cx), "```", "its source");
+    }
+
+    #[gpui::test]
+    fn up_and_down_enter_a_widget_at_the_side_they_come_from(cx: &mut TestAppContext) {
+        let (editor, cx) = file_with(Some("note.md"), CODE, cx);
+        move_cursor(&editor, CODE.len(), cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up");
+        assert!(widget_line(&editor, 2, cx).is_some(), "still closed");
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&editor, cx), CODE_BLOCK.end, "at its end");
+        assert_eq!(shown_line(&editor, 4, cx), "```", "open");
+
+        move_cursor(&editor, 0, cx);
+        cx.run_until_parked();
+        assert!(widget_line(&editor, 2, cx).is_some(), "closed again");
+        cx.simulate_keystrokes("down down");
+        assert_eq!(cursor(&editor, cx), CODE_BLOCK.start, "at its start");
+        assert_eq!(shown_line(&editor, 2, cx), "```", "open");
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            &CODE[cursor(&editor, cx)..][..4],
+            "code",
+            "on to its next line"
+        );
     }
 
     #[gpui::test]

@@ -188,6 +188,16 @@ impl TextLayout {
         (ix, row.min(line.rows() - 1))
     }
 
+    /// The source of the widget shown at `y`, in content coordinates.
+    pub fn widget_at(&self, y: Pixels) -> Option<Range<usize>> {
+        let ix = self
+            .lines
+            .partition_point(|line| line.top <= y)
+            .saturating_sub(1);
+        self.lines.get(ix).filter(|line| line.widget)?;
+        Some(self.map.lines()[ix].source.clone())
+    }
+
     /// Closest source offset to `position`, in content coordinates.
     pub fn offset_for_position(&self, position: Point<Pixels>) -> usize {
         let ix = self
