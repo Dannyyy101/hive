@@ -52,6 +52,7 @@ impl RunStyle {
     fn apply(&mut self, style: Style) {
         match style {
             Style::Bold | Style::Heading(_) => self.bold = true,
+            Style::Rule => {}
             Style::Italic => self.italic = true,
             Style::Strikethrough => self.strikethrough = true,
             Style::Monospace => self.monospace = true,
@@ -106,6 +107,8 @@ pub struct DisplayLine {
     pub runs: Vec<Run>,
     /// The line belongs to a heading of this level, shown larger.
     pub heading: Option<u8>,
+    /// The line is drawn as a horizontal rule.
+    pub rule: bool,
     /// Sorted, gapless, covering both `source` and `text`; never empty.
     chunks: Vec<Chunk>,
 }
@@ -205,7 +208,13 @@ impl DisplayMap {
         let (mut replacements, mut spans) = (Vec::new(), Vec::new());
         for (ix, node) in decorations.nodes.iter().enumerate() {
             let is_open = open.binary_search(&ix).is_ok();
-            spans.extend(node.styles.iter().cloned());
+            // An open rule shows its `---` instead of the line.
+            spans.extend(
+                node.styles
+                    .iter()
+                    .filter(|(_, style)| !(is_open && *style == Style::Rule))
+                    .cloned(),
+            );
             for marker in &node.markers {
                 spans.push((marker.range.clone(), Style::Muted));
                 if let Some(shown_as) = marker.shown_as.as_deref().filter(|_| !is_open) {
@@ -257,6 +266,9 @@ impl DisplayMap {
                     Some(*level)
                 }
                 _ => None,
+            });
+            line.rule = spanning.iter().any(|(range, style)| {
+                *style == Style::Rule && range.start <= source.end && range.end > source.start
             });
             line.runs = line.runs(&spanning, marked.as_ref());
             lines.push(line);
@@ -338,6 +350,7 @@ impl DisplayLine {
             text: shown,
             runs: Vec::new(),
             heading: None,
+            rule: false,
             chunks,
         }
     }
@@ -491,6 +504,7 @@ mod tests {
                 style: RunStyle::default(),
             }],
             heading: None,
+            rule: false,
             text,
             chunks,
         };

@@ -59,6 +59,9 @@ pub enum Style {
     /// Every line the range touches is a heading of this level (1 to 6),
     /// shown larger.
     Heading(u8),
+    /// While the node is closed, every line the range touches is drawn as
+    /// a horizontal rule (a thematic break, `---`).
+    Rule,
 }
 
 impl Decorations {

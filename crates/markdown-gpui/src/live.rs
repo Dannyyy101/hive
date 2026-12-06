@@ -366,14 +366,18 @@ fn markers(
 /// What a marker shows while its node is closed (see [`Marker::shown_as`]).
 fn shown_as(text: &str, marker: &Range<usize>, kind: &NodeKind, is_first: bool) -> Option<String> {
     let source = &text[marker.clone()];
-    // Alone on its line (a code fence, a setext underline, `---`, a lone
-    // `>`): hiding it would leave an empty line.
+    // A thematic break is hidden; an editor draws it as a line instead.
+    if *kind == NodeKind::Rule {
+        return Some(String::new());
+    }
+    // Alone on its line (a code fence, a setext underline, a lone `>`):
+    // hiding it would leave an empty line.
     let line = &text[line_start(text, marker.start)..line_end(text, marker.end)];
     if line.trim() == source.trim() {
         return None;
     }
     match kind {
-        NodeKind::CodeBlock | NodeKind::Table | NodeKind::Html | NodeKind::Rule => None,
+        NodeKind::CodeBlock | NodeKind::Table | NodeKind::Html => None,
         NodeKind::ListItem if is_first => {
             let bullet = source.trim_end();
             if matches!(bullet, "-" | "*" | "+") {
@@ -577,6 +581,18 @@ mod tests {
         );
         let table = node("| a | b |\n|---|---|\n| 1 | 2 |\n", NodeKind::Table).1;
         assert!(table.iter().all(|(_, shown)| shown.is_none()), "{table:?}");
+    }
+
+    #[test]
+    fn a_thematic_break_is_hidden_but_a_setext_underline_is_not() {
+        assert_eq!(
+            node("a\n\n---\n", NodeKind::Rule),
+            ("---", vec![("---", HIDDEN)])
+        );
+        assert_eq!(
+            node("a\n---\n", NodeKind::Heading(2)).1,
+            vec![("---", None)]
+        );
     }
 
     #[test]

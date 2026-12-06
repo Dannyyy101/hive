@@ -196,6 +196,14 @@ impl Element for EditorElement {
                 if origin.y + line.height() < bounds.top() || origin.y > bounds.bottom() {
                     continue;
                 }
+                if line.rule {
+                    // Like the preview's rule: a hairline through the row.
+                    let y = origin.y + (line.height() / 2.).floor();
+                    window.paint_quad(fill(
+                        Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(1.))),
+                        rgb(theme::BORDER),
+                    ));
+                }
                 line.shaped
                     .paint(origin, line.line_height, TextAlign::Left, None, window, cx)
                     .ok();

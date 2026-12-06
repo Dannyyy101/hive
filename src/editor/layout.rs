@@ -41,6 +41,8 @@ pub(super) struct Line {
     /// Height of each of the line's rows.
     pub line_height: Pixels,
     pub shaped: WrappedLine,
+    /// Drawn as a horizontal rule across the text area.
+    pub rule: bool,
 }
 
 impl Line {
@@ -333,6 +335,7 @@ impl ShapeCache {
                 top,
                 line_height: key.line_height * scale(heading),
                 shaped,
+                rule: display.rule,
             };
             top += line.height();
             lines.push(line);

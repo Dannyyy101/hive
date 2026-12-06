@@ -17,7 +17,7 @@ impl Decorator for Markdown {
                     .map(|style| match style {
                         // Only the heading's own lines, not the line break
                         // after it.
-                        Style::Heading(_) => (node.open_range.clone(), *style),
+                        Style::Heading(_) | Style::Rule => (node.open_range.clone(), *style),
                         _ => (range.clone(), *style),
                     })
                     .collect();
@@ -61,7 +61,8 @@ fn styles(kind: &NodeKind) -> &'static [Style] {
         // Monospace keeps a table's columns lined up.
         NodeKind::CodeBlock | NodeKind::Table => &[Style::Monospace],
         NodeKind::Html => &[Style::Muted],
-        NodeKind::Paragraph | NodeKind::ListItem | NodeKind::Quote | NodeKind::Rule => &[],
+        NodeKind::Rule => &[Style::Rule],
+        NodeKind::Paragraph | NodeKind::ListItem | NodeKind::Quote => &[],
     }
 }
 
@@ -110,6 +111,26 @@ mod tests {
         let decorations = Markdown.decorate("see [[Note|it]] here");
         let link = decorations.link_at(12).expect("on the label");
         assert_eq!((link.dest.as_str(), link.wiki), ("Note", true));
+    }
+
+    #[test]
+    fn a_closed_thematic_break_is_drawn_as_a_rule() {
+        let text = "a\n\n---\n\nb";
+        let decorations = Markdown.decorate(text);
+        let lines = |open: &[usize]| -> Vec<(String, bool)> {
+            DisplayMap::decorated(text, None, &decorations, open)
+                .lines()
+                .iter()
+                .map(|line| (line.text.clone(), line.rule))
+                .collect()
+        };
+        assert_eq!(lines(&[])[2], (String::new(), true));
+        let open = decorations.open_nodes(&(5..5));
+        assert_eq!(
+            lines(&open)[2],
+            ("---".to_string(), false),
+            "the cursor on it"
+        );
     }
 
     #[test]
