@@ -1,3 +1,5 @@
 /target
+# Release archives (packaging/package.sh)
+/dist
 *.pdb
 *.rs.bk
