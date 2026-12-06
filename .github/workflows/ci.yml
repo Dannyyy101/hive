@@ -9,22 +9,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    # Windows needs no extra system packages for GPUI (Linux would need
-    # Wayland/X11, xkbcommon, Vulkan and fontconfig headers).
-    runs-on: windows-latest
+  # Formatting doesn't depend on the platform, so it runs once.
+  fmt:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       # The toolchain (stable + rustfmt + clippy) comes from
       # rust-toolchain.toml; rustup installs it on first use.
+      - name: Format
+        run: cargo fmt --all --check
+
+  check:
+    strategy:
+      # One platform failing shouldn't hide whether the others pass.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Windows and macOS need nothing beyond the runner image (macOS uses
+      # Xcode's Metal compiler for GPUI's shaders).
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-deps
+
       - name: Show toolchain
         run: rustup show
 
+      # The cache key includes the runner's OS, so each platform keeps its
+      # own copy of the large GPUI/Typst build.
       - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --all --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

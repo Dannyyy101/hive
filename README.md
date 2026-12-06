@@ -11,6 +11,17 @@ Zed is written in.
   pins the `stable` channel). Built against 1.100.1.
 - Windows: no extra system dependencies. Windowing goes through Win32, text
   through DirectWrite.
+- macOS: Xcode (not only the command line tools): GPUI compiles its Metal
+  shaders with `xcrun metal` during the build.
+- Linux: Wayland/X11, xkbcommon and fontconfig development packages, and a
+  Vulkan driver at runtime. On Debian/Ubuntu:
+
+  ```sh
+  sudo apt-get install libwayland-dev libx11-xcb-dev libxkbcommon-dev \
+    libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev libvulkan1
+  ```
+
+CI builds and tests on all three (`.github/workflows/ci.yml`).
 
 ## Run
 

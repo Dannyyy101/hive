@@ -24,8 +24,9 @@ part of that change.
   - Title in the style of the commits (`feat: …`, `fix: …`).
   - Description: what changed, why, how it was tested.
   - Reference the issue with `Closes #<number>`.
-- Before opening the PR, these must pass (CI runs the same checks, see
-  `.github/workflows/ci.yml`):
+- Before opening the PR, these must pass (CI runs the same checks on
+  Windows, macOS and Linux, see `.github/workflows/ci.yml`; code behind
+  `#[cfg(target_os = …)]` for another OS is only checked there):
   - `cargo fmt --all --check`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
   - `cargo test --workspace --locked`

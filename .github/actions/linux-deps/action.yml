@@ -1,0 +1,21 @@
+name: Linux build dependencies
+description: >
+  System packages GPUI needs to build on Ubuntu: Wayland and X11 client
+  libraries, xkbcommon, and fontconfig/freetype for text. Vulkan is loaded
+  at runtime, so only the loader is needed, not headers.
+
+runs:
+  using: composite
+  steps:
+    - name: Install packages
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libwayland-dev \
+          libx11-xcb-dev \
+          libxkbcommon-dev \
+          libxkbcommon-x11-dev \
+          libfontconfig-dev \
+          libfreetype-dev \
+          libvulkan1
