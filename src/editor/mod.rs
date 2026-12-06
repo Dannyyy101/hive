@@ -11,7 +11,7 @@
 //! rendered, with the syntax of the element under the cursor visible.
 //! Typst files are highlighted.
 //! Tables, code blocks and images are drawn as widgets by the app's
-//! [`RenderWidget`] until the cursor enters them.
+//! [`WidgetRenderer`] until the cursor enters them.
 
 mod decoration;
 mod display_map;
@@ -29,7 +29,7 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 
-pub use self::decoration::{Link, LinkKind, RenderWidget, Syntax};
+pub use self::decoration::{Language, Link, LinkKind, Syntax, Widget, WidgetRenderer};
 use self::{
     decoration::{Checkbox, Decorations, Decorator},
     element::EditorElement,
@@ -202,12 +202,12 @@ pub struct Editor {
     live: bool,
     /// How the text is shown; empty for languages without a decorator.
     decorations: Rc<Decorations>,
-    /// Document generation, revision and decorator the decorations were
+    /// Document generation, revision and language the decorations were
     /// made for.
-    decorated: Option<(u64, u64, Option<DecoratorKind>)>,
+    decorated: Option<(u64, u64, Option<Language>)>,
     /// Bumped whenever the decorations are made anew.
     decorations_version: u64,
-    render_widget: RenderWidget,
+    widgets: Rc<dyn WidgetRenderer>,
     find_bar: Entity<FindBar>,
     find: FindState,
     _subscriptions: Vec<Subscription>,
@@ -232,21 +232,15 @@ impl ScrollAnchor {
     }
 }
 
-/// Which [`Decorator`] a document is shown with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecoratorKind {
-    Markdown,
-    Typst,
-}
-
 /// Files larger than this are shown undecorated: decorating runs on the
 /// UI thread on every edit and grows with the text (about 2 ms per
 /// 100 KB in a release build).
 const DECORATE_LIMIT: usize = 512 * 1024;
 
-impl DecoratorKind {
-    /// Markdown is decorated only when shown `live`: its decorations
-    /// render it. Typst's only highlight the source, so they always apply.
+impl Language {
+    /// The language `document` is decorated as. Markdown is decorated only
+    /// when shown `live`: its decorations render it. Typst's only highlight
+    /// the source, so they always apply.
     fn for_document(document: &Document, live: bool) -> Option<Self> {
         if document.buffer.text().len() > DECORATE_LIMIT {
             return None;
@@ -313,8 +307,12 @@ impl Focusable for Editor {
 }
 
 impl Editor {
-    /// Widgets (tables, code blocks, images) are drawn by `render_widget`.
-    pub fn new(render_widget: RenderWidget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Widgets (tables, code blocks, images) are drawn by `widgets`.
+    pub fn new(
+        widgets: Rc<dyn WidgetRenderer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let find_bar = cx.new(FindBar::new);
         let subscription = cx.subscribe_in(&find_bar, window, Self::on_find_event);
         Self {
@@ -332,7 +330,7 @@ impl Editor {
             decorations: Rc::default(),
             decorated: None,
             decorations_version: 0,
-            render_widget,
+            widgets,
             find_bar,
             find: FindState::default(),
             _subscriptions: vec![subscription],
@@ -403,6 +401,11 @@ impl Editor {
         &self.document.buffer
     }
 
+    /// The language the current decorations were made for.
+    fn language(&self) -> Option<Language> {
+        self.decorated.and_then(|(_, _, language)| language)
+    }
+
     /// Runs `f` on the buffer, then scrolls the cursor into view.
     fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         f(&mut self.document.buffer);
@@ -453,7 +456,7 @@ impl Editor {
     /// Decorates the text again if it changed since the decorations were
     /// made. Parsing runs synchronously; it is fast enough for every edit.
     fn refresh_decorations(&mut self) {
-        let kind = DecoratorKind::for_document(&self.document, self.live);
+        let kind = Language::for_document(&self.document, self.live);
         let wanted = (self.document_generation, self.buffer().revision(), kind);
         if self.decorated == Some(wanted) {
             return;
@@ -1107,7 +1110,7 @@ impl Render for Editor {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{AnyElement, TestAppContext, VisualTestContext};
 
     use super::*;
 
@@ -1132,7 +1135,7 @@ mod tests {
     fn file_with_widgets<'a>(
         path: Option<&str>,
         text: &str,
-        widgets: impl FnOnce(&mut App) -> RenderWidget + 'static,
+        widgets: impl FnOnce(&mut App) -> Rc<dyn WidgetRenderer> + 'static,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Editor>, &'a mut VisualTestContext) {
         let path = path.map(|path| RelPath::new(path).expect("valid path"));
@@ -1160,11 +1163,17 @@ mod tests {
     const WIDGET_LINE: f32 = 10.;
 
     /// Draws a widget as a box [`WIDGET_LINE`] high per source line.
-    fn test_widget() -> RenderWidget {
-        Rc::new(|source, _, _| {
-            let lines = source.lines().count() as f32;
+    struct TestWidgets;
+
+    impl WidgetRenderer for TestWidgets {
+        fn render(&self, widget: Widget, _: &mut Window, _: &mut App) -> AnyElement {
+            let lines = widget.source.lines().count() as f32;
             div().w_full().h(px(WIDGET_LINE * lines)).into_any_element()
-        })
+        }
+    }
+
+    fn test_widget() -> Rc<dyn WidgetRenderer> {
+        Rc::new(TestWidgets)
     }
 
     fn text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
@@ -1382,8 +1391,8 @@ mod tests {
             path: Some(RelPath::new("big.md").expect("valid path")),
             ..Document::default()
         };
-        let kind = |len| DecoratorKind::for_document(&document(len), true);
-        assert_eq!(kind(DECORATE_LIMIT), Some(DecoratorKind::Markdown));
+        let kind = |len| Language::for_document(&document(len), true);
+        assert_eq!(kind(DECORATE_LIMIT), Some(Language::Markdown));
         assert_eq!(kind(DECORATE_LIMIT + 1), None);
     }
 
@@ -1394,11 +1403,11 @@ mod tests {
                 path: Some(RelPath::new(path).expect("valid path")),
                 ..Document::default()
             };
-            DecoratorKind::for_document(&document, live)
+            Language::for_document(&document, live)
         };
-        assert_eq!(kind("a.typ", true), Some(DecoratorKind::Typst));
-        assert_eq!(kind("a.typ", false), Some(DecoratorKind::Typst));
-        assert_eq!(kind("a.md", true), Some(DecoratorKind::Markdown));
+        assert_eq!(kind("a.typ", true), Some(Language::Typst));
+        assert_eq!(kind("a.typ", false), Some(Language::Typst));
+        assert_eq!(kind("a.md", true), Some(Language::Markdown));
         assert_eq!(kind("a.md", false), None);
         assert_eq!(kind("a.txt", true), None);
     }
@@ -1497,12 +1506,18 @@ mod tests {
             - one\n  - two\n1. three\n- [ ] four\n- [x] five\n\n> quote\n> > deeper\n\n\
             ```rust\nfn x() {}\n```\n\n| a | b |\n|:-:|--:|\n| 1 |\n\n---\n\n<div>html</div>\n\n\
             text ![alt](img/a.png) more ![[b.png|80]] ![x](https://x.org/a.png)\n\n###### small\n";
-        let markdown = |cx: &mut App| -> RenderWidget {
+        struct Markdown(Entity<markdown_gpui::Preview>);
+        impl WidgetRenderer for Markdown {
+            fn render(&self, widget: Widget, window: &mut Window, cx: &mut App) -> AnyElement {
+                self.0.update(cx, |preview, cx| {
+                    preview.render_block(widget.source, window, cx)
+                })
+            }
+        }
+        let markdown = |cx: &mut App| -> Rc<dyn WidgetRenderer> {
             let colors = theme::markdown_colors();
             let preview = cx.new(|_| markdown_gpui::Preview::new("/nowhere".into(), colors));
-            Rc::new(move |source, window, cx| {
-                preview.update(cx, |preview, cx| preview.render_block(source, window, cx))
-            })
+            Rc::new(Markdown(preview))
         };
         let (editor, cx) = file_with_widgets(Some("a.md"), SAMPLE, markdown, cx);
         move_cursor(&editor, SAMPLE.len(), cx);

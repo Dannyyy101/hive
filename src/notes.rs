@@ -13,14 +13,14 @@ use std::{
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Render, SharedString,
-    Subscription, Task, Window, div, prelude::*, rgb,
+    Subscription, Task, WeakEntity, Window, div, prelude::*, rgb,
 };
 
 use markdown_gpui::{Preview as MarkdownPreview, PreviewEvent};
 use typst_gpui::Preview;
 
 use crate::{
-    editor::{Editor, EditorEvent, Link, LinkKind, RenderWidget},
+    editor::{Editor, EditorEvent, Language, Link, LinkKind, Widget, WidgetRenderer},
     module::{self, BackToComb, Detail, Icon, Module},
     project::{DiskChange, Document, FileError, Project, RelPath, SaveMode},
     theme, ui_text,
@@ -92,17 +92,10 @@ impl Notes {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
         let markdown = cx.new(|_| MarkdownPreview::new(root.clone(), theme::markdown_colors()));
-        // Widgets are drawn like the preview draws their blocks, with links
-        // and images resolved the same way.
-        let render_widget: RenderWidget = {
-            let markdown = markdown.downgrade();
-            Rc::new(move |source, window, cx| {
-                markdown
-                    .update(cx, |preview, cx| preview.render_block(source, window, cx))
-                    .unwrap_or_else(|_| div().into_any_element())
-            })
-        };
-        let editor = cx.new(|cx| Editor::new(render_widget, window, cx));
+        let widgets = Rc::new(Widgets {
+            markdown: markdown.downgrade(),
+        });
+        let editor = cx.new(|cx| Editor::new(widgets, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Close => window.dispatch_action(Box::new(BackToComb), cx),
@@ -537,6 +530,25 @@ impl Module for Entity<Notes> {
 
     fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.read(cx).editor.focus_handle(cx));
+    }
+}
+
+/// Draws the editor's widgets like the previews draw their blocks: links
+/// and images are resolved the same way.
+struct Widgets {
+    markdown: WeakEntity<MarkdownPreview>,
+}
+
+impl WidgetRenderer for Widgets {
+    fn render(&self, widget: Widget, window: &mut Window, cx: &mut App) -> AnyElement {
+        let element = match widget.language {
+            Language::Markdown => self.markdown.update(cx, |preview, cx| {
+                preview.render_block(widget.source, window, cx)
+            }),
+            // Typst has no widgets yet.
+            Language::Typst => return div().into_any_element(),
+        };
+        element.unwrap_or_else(|_| div().into_any_element())
     }
 }
 
