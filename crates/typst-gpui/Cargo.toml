@@ -3,6 +3,7 @@ name = "typst-gpui"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT"
 description = "Compiles Typst documents in the background and shows them in GPUI."
 publish = false
 

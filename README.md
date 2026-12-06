@@ -93,3 +93,9 @@ incremental.
 GPUI notes: UI is a tree of `div()` elements styled with a Tailwind-like API.
 State lives in entities (`cx.new`), and a view is an entity implementing
 `Render`. After mutating state, call `cx.notify()` to request a re-render.
+
+## License
+
+Hive is released under the [MIT License](LICENSE). Release archives also
+contain the licenses of the bundled dependencies, fonts and icons
+(`licenses/`).
