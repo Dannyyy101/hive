@@ -37,6 +37,10 @@ actions!(
     [
         Backspace,
         Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
+        DeleteToLineStart,
+        DeleteToLineEnd,
         Newline,
         Tab,
         Left,
@@ -57,6 +61,8 @@ actions!(
         SelectEnd,
         DocumentStart,
         DocumentEnd,
+        SelectDocumentStart,
+        SelectDocumentEnd,
         SelectAll,
         Copy,
         Cut,
@@ -107,6 +113,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-end", SelectEnd, ctx),
         KeyBinding::new("secondary-home", DocumentStart, ctx),
         KeyBinding::new("secondary-end", DocumentEnd, ctx),
+        KeyBinding::new("secondary-shift-home", SelectDocumentStart, ctx),
+        KeyBinding::new("secondary-shift-end", SelectDocumentEnd, ctx),
+        KeyBinding::new(&format!("{word}-backspace"), DeleteWordLeft, ctx),
+        KeyBinding::new(&format!("{word}-delete"), DeleteWordRight, ctx),
         KeyBinding::new("secondary-a", SelectAll, ctx),
         KeyBinding::new("secondary-c", Copy, ctx),
         KeyBinding::new("secondary-x", Cut, ctx),
@@ -118,6 +128,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(find_bar::REPLACE_KEY, FindAndReplace, ctx),
         KeyBinding::new("escape", Close, ctx),
     ]);
+
+    // macOS moves by line and document with Cmd and the arrows, and
+    // deletes to the line's ends with Cmd. Elsewhere Ctrl+arrows already
+    // move by word, and Home/End cover lines.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("cmd-left", Home, ctx),
+            KeyBinding::new("cmd-right", End, ctx),
+            KeyBinding::new("cmd-shift-left", SelectHome, ctx),
+            KeyBinding::new("cmd-shift-right", SelectEnd, ctx),
+            KeyBinding::new("cmd-up", DocumentStart, ctx),
+            KeyBinding::new("cmd-down", DocumentEnd, ctx),
+            KeyBinding::new("cmd-shift-up", SelectDocumentStart, ctx),
+            KeyBinding::new("cmd-shift-down", SelectDocumentEnd, ctx),
+            KeyBinding::new("cmd-backspace", DeleteToLineStart, ctx),
+            KeyBinding::new("cmd-delete", DeleteToLineEnd, ctx),
+        ]);
+    }
 }
 
 pub enum EditorEvent {
@@ -703,9 +731,15 @@ impl Render for Editor {
             SelectEnd => |this, cx| this.motion(Motion::LineEnd, true, cx),
             DocumentStart => |this, cx| this.motion(Motion::DocumentStart, false, cx),
             DocumentEnd => |this, cx| this.motion(Motion::DocumentEnd, false, cx),
+            SelectDocumentStart => |this, cx| this.motion(Motion::DocumentStart, true, cx),
+            SelectDocumentEnd => |this, cx| this.motion(Motion::DocumentEnd, true, cx),
             SelectAll => |this, cx| this.change(cx, Buffer::select_all),
             Backspace => |this, cx| this.change(cx, Buffer::backspace),
             Delete => |this, cx| this.change(cx, Buffer::delete),
+            DeleteWordLeft => |this, cx| this.change(cx, |b| b.delete_to(Motion::WordLeft)),
+            DeleteWordRight => |this, cx| this.change(cx, |b| b.delete_to(Motion::WordRight)),
+            DeleteToLineStart => |this, cx| this.change(cx, |b| b.delete_to(Motion::LineStart)),
+            DeleteToLineEnd => |this, cx| this.change(cx, |b| b.delete_to(Motion::LineEnd)),
             Newline => |this, cx| this.change(cx, |buffer| buffer.insert("\n")),
             Tab => |this, cx| this.change(cx, |buffer| buffer.insert(INDENT)),
             Undo => |this, cx| this.change(cx, |buffer| {
@@ -821,6 +855,44 @@ mod tests {
 
     fn cursor(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
         editor.read_with(cx, |editor, _| editor.buffer().cursor())
+    }
+
+    #[gpui::test]
+    fn word_deletion_keys_delete_whole_words(cx: &mut TestAppContext) {
+        let word = if cfg!(target_os = "macos") {
+            "alt"
+        } else {
+            "ctrl"
+        };
+        let (editor, cx) = editor_with("one two three", cx);
+        move_cursor(&editor, 7, cx);
+        cx.simulate_keystrokes(&format!("{word}-backspace"));
+        assert_eq!(text(&editor, cx), "one  three");
+        cx.simulate_keystrokes(&format!("{word}-delete"));
+        assert_eq!(text(&editor, cx), "one ");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_with_arrows_and_backspace_works_on_lines(cx: &mut TestAppContext) {
+        let (editor, cx) = editor_with("first line\nsecond line", cx);
+        move_cursor(&editor, 15, cx);
+        cx.simulate_keystrokes("cmd-left");
+        assert_eq!(cursor(&editor, cx), 11, "start of the line");
+        cx.simulate_keystrokes("cmd-right");
+        assert_eq!(cursor(&editor, cx), 22, "end of the line");
+        cx.simulate_keystrokes("cmd-shift-left");
+        assert_eq!(selection(&editor, cx), 11..22);
+        cx.simulate_keystrokes("cmd-up");
+        assert_eq!(cursor(&editor, cx), 0);
+        cx.simulate_keystrokes("cmd-shift-down");
+        assert_eq!(selection(&editor, cx), 0..22);
+        cx.simulate_keystrokes("cmd-down");
+
+        cx.simulate_keystrokes("cmd-backspace");
+        assert_eq!(text(&editor, cx), "first line\n");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(text(&editor, cx), "first line\nsecond line");
     }
 
     #[gpui::test]

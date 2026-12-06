@@ -368,6 +368,28 @@ impl Buffer {
         }
     }
 
+    /// Deletes the selection, or else from the cursor to where `motion`
+    /// would move it: the word before or after it, or the rest of the line.
+    /// At a line's start or end, line deletion takes the line break
+    /// instead. Runs in one direction are one undo step, like Backspace.
+    pub fn delete_to(&mut self, motion: Motion) {
+        if !self.selection.is_empty() || self.marked.is_some() {
+            return self.replace(None, "");
+        }
+        let cursor = self.cursor();
+        let target = match self.motion_target(motion, cursor) {
+            target if target != cursor => target,
+            _ if motion == Motion::LineStart => self.previous_boundary(cursor),
+            _ if motion == Motion::LineEnd => self.next_boundary(cursor),
+            target => target,
+        };
+        if target < cursor {
+            self.edit_as(target..cursor, "", EditKind::Backspace);
+        } else if target > cursor {
+            self.edit_as(cursor..target, "", EditKind::DeleteForward);
+        }
+    }
+
     /// Replaces several ranges at once (find and replace) as one undo step
     /// of its own. Ranges are offsets into the current text.
     ///
@@ -565,7 +587,13 @@ impl Buffer {
                 _ => {}
             }
         }
-        let target = match motion {
+        let target = self.motion_target(motion, cursor);
+        self.move_to(target, extend);
+    }
+
+    /// Where `motion` moves a cursor at `cursor`.
+    fn motion_target(&self, motion: Motion, cursor: usize) -> usize {
+        match motion {
             Motion::Left => self.previous_boundary(cursor),
             Motion::Right => self.next_boundary(cursor),
             Motion::WordLeft => self.previous_word_start(cursor),
@@ -574,8 +602,7 @@ impl Buffer {
             Motion::LineEnd => self.line_end(cursor),
             Motion::DocumentStart => 0,
             Motion::DocumentEnd => self.text.len(),
-        };
-        self.move_to(target, extend);
+        }
     }
 
     /// Moves the cursor to `offset`, extending the selection if asked.
@@ -805,6 +832,60 @@ mod tests {
         let mut buffer = at("ab", 0);
         buffer.backspace();
         assert_eq!(buffer.text(), "ab");
+    }
+
+    #[test]
+    fn words_are_deleted_up_to_the_word_motion() {
+        let mut buffer = at("one two  three", 14);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "one two  ");
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "one ", "spaces go with the word");
+
+        let mut buffer = at("one two", 0);
+        buffer.delete_to(Motion::WordRight);
+        assert_eq!(buffer.text(), " two");
+
+        let mut buffer = at("end\nnext", 4);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "next", "across the line break");
+    }
+
+    #[test]
+    fn line_deletion_takes_the_break_at_the_edge() {
+        let mut buffer = at("ab\ncd ef", 7);
+        buffer.delete_to(Motion::LineStart);
+        assert_eq!((buffer.text(), buffer.cursor()), ("ab\nf", 3));
+        buffer.delete_to(Motion::LineStart);
+        assert_eq!(buffer.text(), "abf", "at the start: the break");
+
+        let mut buffer = at("ab\ncd", 1);
+        buffer.delete_to(Motion::LineEnd);
+        assert_eq!(buffer.text(), "a\ncd");
+        buffer.delete_to(Motion::LineEnd);
+        assert_eq!(buffer.text(), "acd");
+
+        let mut buffer = at("ab", 0);
+        buffer.delete_to(Motion::LineStart);
+        assert_eq!(buffer.text(), "ab", "nothing before the start");
+    }
+
+    #[test]
+    fn deleting_to_a_motion_removes_a_selection_first() {
+        let mut buffer = at("one two", 0);
+        buffer.select(1..5);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "owo");
+    }
+
+    #[test]
+    fn a_run_of_word_deletions_is_one_undo_step() {
+        let mut buffer = at("a b c", 5);
+        buffer.delete_to(Motion::WordLeft);
+        buffer.delete_to(Motion::WordLeft);
+        assert_eq!(buffer.text(), "a ");
+        buffer.undo();
+        assert_eq!(buffer.text(), "a b c");
     }
 
     #[test]
