@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, ElementInputHandler,
     Entity, GlobalElementId, InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Style,
-    TextAlign, Window, fill, point, px, relative, rgb, rgba, size,
+    TextAlign, Window, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 use super::{
@@ -113,7 +113,8 @@ impl Element for EditorElement {
             let line = &layout.lines[*ix];
             let on_screen = line.is_within(scroll_y, scroll_y + bounds.size.height);
             if on_screen || cache.widget_height(source).is_none() {
-                let (element, height) = measure(&render, source, bounds.size.width, window, cx);
+                let (element, height) =
+                    measure(&render, *ix, source, bounds.size.width, window, cx);
                 changed |= cache.set_widget_height(source, height);
                 widgets.push((*ix, element));
             }
@@ -196,7 +197,7 @@ impl Element for EditorElement {
                         // Scrolled into view just now: measured late, so a
                         // changed height only shows on the next frame.
                         let (element, height) =
-                            measure(&render, &source, bounds.size.width, window, cx);
+                            measure(&render, ix, &source, bounds.size.width, window, cx);
                         if cache.set_widget_height(&source, height) {
                             window.request_animation_frame();
                         }
@@ -302,15 +303,23 @@ impl EditorElement {
     }
 }
 
-/// The widget for `source`, laid out at `width`, and its height.
+/// The widget for `source` on display line `ix`, laid out at `width`, and
+/// its height. Each widget gets an id of its own, so the element state of
+/// its contents (e.g. a link's pressed state) isn't shared with another
+/// widget's that has the same ids.
 fn measure(
     render: &RenderWidget,
+    ix: usize,
     source: &str,
     width: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> (AnyElement, Pixels) {
-    let mut element = render(source, window, cx);
+    let mut element = div()
+        .id(("widget", ix))
+        .w_full()
+        .child(render(source, window, cx))
+        .into_any_element();
     let available = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
     let height = element.layout_as_root(available, window, cx).height;
     (element, height)
