@@ -170,8 +170,16 @@ enum DecoratorKind {
     Markdown,
 }
 
+/// Files larger than this are shown undecorated: decorating runs on the
+/// UI thread on every edit and grows with the text (about 2 ms per
+/// 100 KB in a release build).
+const DECORATE_LIMIT: usize = 512 * 1024;
+
 impl DecoratorKind {
     fn for_document(document: &Document) -> Option<Self> {
+        if document.buffer.text().len() > DECORATE_LIMIT {
+            return None;
+        }
         document
             .path
             .as_ref()
@@ -996,6 +1004,18 @@ mod tests {
             let target = layout.position_for_offset(offset);
             layout.content_to_window(point(target.x + px(1.), target.y + px(2.)))
         })
+    }
+
+    #[test]
+    fn large_files_are_not_decorated() {
+        let document = |len: usize| Document {
+            buffer: Buffer::from_file(&"a".repeat(len)),
+            path: Some(RelPath::new("big.md").expect("valid path")),
+            ..Document::default()
+        };
+        let kind = |len| DecoratorKind::for_document(&document(len));
+        assert_eq!(kind(DECORATE_LIMIT), Some(DecoratorKind::Markdown));
+        assert_eq!(kind(DECORATE_LIMIT + 1), None);
     }
 
     #[gpui::test]
