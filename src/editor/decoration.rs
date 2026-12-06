@@ -1,0 +1,160 @@
+//! Decorations: how a language wants its source shown in the editor.
+//!
+//! A [`Decorator`] turns the buffer's text into [nodes](DecoratedNode),
+//! each with styles (always applied) and syntax markers (hidden or
+//! replaced while the node is closed). A node is open while the selection
+//! touches its range, endpoints included; then its markers show as dimmed
+//! source. Moving the cursor only changes which nodes are open; nothing is
+//! parsed again.
+
+use std::ops::Range;
+
+/// Turns a language's source into decorations. Runs on every edit, so it
+/// must be fast.
+pub trait Decorator {
+    fn decorate(&self, text: &str) -> Decorations;
+}
+
+/// Everything a [`Decorator`] found in a text.
+#[derive(Debug, Default)]
+pub struct Decorations {
+    pub nodes: Vec<DecoratedNode>,
+}
+
+/// One element of the text: a heading, a list item, `**bold**`, a link.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecoratedNode {
+    /// The selection touching this range opens the node.
+    pub range: Range<usize>,
+    /// Applied whether the node is open or not.
+    pub styles: Vec<(Range<usize>, Style)>,
+    /// Never spanning a line break, and never overlapping another node's.
+    pub markers: Vec<Marker>,
+    /// Where the node leads when followed (Cmd/Ctrl+click).
+    pub link: Option<Link>,
+}
+
+/// Where a link leads, as written in the source; the app resolves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub dest: String,
+    pub kind: LinkKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// A URL or path, as in `[text](url)`.
+    Url,
+    /// A note name, as in `[[Note]]`.
+    Wiki,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marker {
+    pub range: Range<usize>,
+    /// What is shown while the node is closed: `Some("")` hides the
+    /// marker, `None` keeps the source. Markers are always dimmed.
+    pub shown_as: Option<String>,
+}
+
+/// A way of styling a range of text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Bold,
+    Italic,
+    Strikethrough,
+    Monospace,
+    /// Inline code: monospace on a background.
+    Code,
+    Muted,
+    /// Link color, underlined.
+    Link,
+    /// Every line the range touches is a heading of this level (1 to 6),
+    /// shown larger.
+    Heading(u8),
+    /// While the node is closed, every line the range touches is drawn as
+    /// a horizontal rule (a thematic break, `---`).
+    Rule,
+}
+
+impl Decorations {
+    /// The nodes the selection touches, endpoints included, as sorted
+    /// indices into [`Self::nodes`].
+    pub fn open_nodes(&self, selection: &Range<usize>) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.range.start <= selection.end && selection.start <= node.range.end
+            })
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
+    /// The innermost link shown at `offset`.
+    pub fn link_at(&self, offset: usize) -> Option<&Link> {
+        self.nodes
+            .iter()
+            .filter(|node| node.range.start < offset && offset < node.range.end)
+            .filter_map(|node| Some((node.range.len(), node.link.as_ref()?)))
+            .min_by_key(|(len, _)| *len)
+            .map(|(_, link)| link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(range: Range<usize>) -> DecoratedNode {
+        DecoratedNode {
+            range,
+            ..DecoratedNode::default()
+        }
+    }
+
+    #[test]
+    fn a_node_is_open_while_the_selection_touches_it() {
+        let decorations = Decorations {
+            nodes: vec![node(2..5), node(8..10)],
+        };
+        assert_eq!(decorations.open_nodes(&(0..0)), Vec::<usize>::new());
+        assert_eq!(decorations.open_nodes(&(2..2)), [0], "at the start");
+        assert_eq!(decorations.open_nodes(&(5..5)), [0], "at the end");
+        assert_eq!(decorations.open_nodes(&(6..7)), Vec::<usize>::new());
+        assert_eq!(
+            decorations.open_nodes(&(4..8)),
+            [0, 1],
+            "a selection across both"
+        );
+    }
+
+    #[test]
+    fn the_innermost_link_wins() {
+        let link = |dest: &str| Link {
+            dest: dest.into(),
+            kind: LinkKind::Url,
+        };
+        let decorations = Decorations {
+            nodes: vec![
+                DecoratedNode {
+                    link: Some(link("outer")),
+                    ..node(0..20)
+                },
+                DecoratedNode {
+                    link: Some(link("inner")),
+                    ..node(5..10)
+                },
+            ],
+        };
+        assert_eq!(
+            decorations.link_at(7).map(|l| l.dest.as_str()),
+            Some("inner")
+        );
+        assert_eq!(
+            decorations.link_at(12).map(|l| l.dest.as_str()),
+            Some("outer")
+        );
+        assert_eq!(decorations.link_at(0), None, "not on its first marker");
+    }
+}
