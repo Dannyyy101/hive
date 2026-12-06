@@ -1,5 +1,5 @@
-//! The notes module in the hub: the editor with a preview beside it
-//! (Typst for `.typ`, Markdown for `.md`), and the documents of the
+//! The notes module in the hub: the editor, live or with a preview beside
+//! it (Typst for `.typ`, Markdown for `.md`), and the documents of the
 //! workspace folder behind them.
 //!
 //! The window around it ([`crate::app::Hive`]) owns the palette and the
@@ -8,6 +8,7 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use gpui::{
@@ -19,7 +20,7 @@ use markdown_gpui::{Preview as MarkdownPreview, PreviewEvent};
 use typst_gpui::Preview;
 
 use crate::{
-    editor::{Editor, EditorEvent, Link, LinkKind},
+    editor::{Editor, EditorEvent, Link, LinkKind, RenderWidget},
     module::{self, BackToComb, Detail, Icon, Module},
     project::{DiskChange, Document, FileError, Project, RelPath, SaveMode},
     theme, ui_text,
@@ -37,17 +38,32 @@ pub enum NotesEvent {
     AskSavePath,
 }
 
+/// How a file is shown, chosen per language in the palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    /// The plain text.
+    Source,
+    /// Rendered in the editor; what the cursor is in shows its source.
+    /// Markdown only for now: Typst files show their source.
+    Live,
+    /// The plain text beside a preview.
+    Split,
+}
+
 pub struct Notes {
     /// The workspace folder and the documents not currently on screen.
     project: Project,
     /// Kept alive while on the comb, so the text survives navigating away.
     editor: Entity<Editor>,
     /// Compiled view of the open file, shown beside the editor for `.typ`
-    /// files.
+    /// files in the split view.
     preview: Entity<Preview>,
     /// Rendered view of the open file, shown beside the editor for `.md`
-    /// files.
+    /// files in the split view. It also draws the live editor's widgets.
     markdown: Entity<MarkdownPreview>,
+    markdown_view: ViewMode,
+    /// Split until Typst can be edited live.
+    typst_view: ViewMode,
     /// File and editor revision a preview was last given, so it only
     /// updates on actual edits.
     previewed: Option<(RelPath, u64)>,
@@ -74,17 +90,28 @@ impl EventEmitter<NotesEvent> for Notes {}
 
 impl Notes {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| Editor::new(window, cx));
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
         let markdown = cx.new(|_| MarkdownPreview::new(root.clone(), theme::markdown_colors()));
+        // Widgets are drawn like the preview draws their blocks, with links
+        // and images resolved the same way.
+        let render_widget: RenderWidget = {
+            let markdown = markdown.downgrade();
+            Rc::new(move |source, window, cx| {
+                markdown
+                    .update(cx, |preview, cx| preview.render_block(source, window, cx))
+                    .unwrap_or_else(|_| div().into_any_element())
+            })
+        };
+        let editor = cx.new(|cx| Editor::new(render_widget, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Close => window.dispatch_action(Box::new(BackToComb), cx),
                 EditorEvent::FollowLink(link) => this.follow_link(link, cx),
             }),
-            // The header shows the file name and unsaved state; the preview
-            // follows the text.
+            // The header shows the file name and unsaved state; the view
+            // follows the file's language, the preview the text.
             cx.observe(&editor, |this, _, cx| {
+                this.sync_view(cx);
                 this.sync_preview(cx);
                 cx.notify();
             }),
@@ -107,6 +134,8 @@ impl Notes {
             editor,
             preview,
             markdown,
+            markdown_view: ViewMode::Live,
+            typst_view: ViewMode::Split,
             previewed: None,
             files_stale: true,
             known_files: None,
@@ -132,6 +161,38 @@ impl Notes {
 
     pub fn root(&self) -> &Path {
         self.project.root()
+    }
+
+    /// The view chosen for the open file's language; `None` for files
+    /// without a rendered form.
+    pub fn view(&self, cx: &App) -> Option<ViewMode> {
+        let path = self.editor.read(cx).document().path.as_ref()?;
+        if path.is_markdown() {
+            Some(self.markdown_view)
+        } else if path.is_typst() {
+            Some(self.typst_view)
+        } else {
+            None
+        }
+    }
+
+    /// Shows files of the open file's language as `mode` from now on.
+    pub fn set_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        let path = self.editor.read(cx).document().path.clone();
+        match path {
+            Some(path) if path.is_markdown() => self.markdown_view = mode,
+            Some(path) if path.is_typst() => self.typst_view = mode,
+            _ => return self.notify_user(ui_text::NO_VIEWS, cx),
+        }
+        self.sync_view(cx);
+        cx.notify();
+    }
+
+    /// The editor shows the text rendered only in the live view.
+    fn sync_view(&mut self, cx: &mut Context<Self>) {
+        let live = self.view(cx) == Some(ViewMode::Live);
+        self.editor
+            .update(cx, |editor, cx| editor.set_live(live, cx));
     }
 
     /// Hands the editor's text to the matching preview if it's a Typst or
@@ -487,9 +548,13 @@ impl Render for Notes {
             .as_ref()
             .map_or_else(|| ui_text::UNTITLED.to_string(), RelPath::to_string);
         let dirty = document.buffer.is_dirty();
-        let preview: Option<AnyView> = match &document.path {
-            Some(path) if path.is_typst() => Some(self.preview.clone().into()),
-            Some(path) if path.is_markdown() => Some(self.markdown.clone().into()),
+        let preview: Option<AnyView> = match (&document.path, self.view(cx)) {
+            (Some(path), Some(ViewMode::Split)) if path.is_typst() => {
+                Some(self.preview.clone().into())
+            }
+            (Some(path), Some(ViewMode::Split)) if path.is_markdown() => {
+                Some(self.markdown.clone().into())
+            }
             _ => None,
         };
         // Files with changes that were switched away from.
@@ -556,6 +621,41 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[gpui::test]
+    fn each_language_keeps_its_own_view(cx: &mut gpui::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a.md", "b.typ", "c.txt"] {
+            fs::write(root.path().join(name), "").unwrap();
+        }
+        let path = |name: &str| RelPath::new(name).unwrap();
+        let root_path = root.path().to_path_buf();
+        let (notes, cx) = cx.add_window_view(|window, cx| Notes::new(root_path, window, cx));
+        let state = |notes: &Entity<Notes>, cx: &mut gpui::VisualTestContext| {
+            notes.read_with(cx, |notes, cx| {
+                (notes.view(cx), notes.editor.read(cx).is_live())
+            })
+        };
+
+        notes.update(cx, |notes, cx| notes.open_file(&path("a.md"), cx));
+        assert_eq!(state(&notes, cx), (Some(ViewMode::Live), true));
+        notes.update(cx, |notes, cx| notes.set_view(ViewMode::Split, cx));
+        assert_eq!(state(&notes, cx), (Some(ViewMode::Split), false));
+
+        notes.update(cx, |notes, cx| notes.open_file(&path("b.typ"), cx));
+        assert_eq!(state(&notes, cx), (Some(ViewMode::Split), false));
+        notes.update(cx, |notes, cx| notes.set_view(ViewMode::Source, cx));
+        notes.update(cx, |notes, cx| notes.open_file(&path("a.md"), cx));
+        assert_eq!(
+            state(&notes, cx),
+            (Some(ViewMode::Split), false),
+            "Markdown's stayed"
+        );
+
+        notes.update(cx, |notes, cx| notes.open_file(&path("c.txt"), cx));
+        notes.update(cx, |notes, cx| notes.set_view(ViewMode::Live, cx));
+        assert_eq!(state(&notes, cx), (None, false), "text has no views");
+    }
 
     #[test]
     fn only_added_or_removed_files_change_the_list() {

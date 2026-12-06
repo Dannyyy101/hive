@@ -9,6 +9,8 @@
 //!
 //! Markdown files are edited live: a [decorator](decoration) shows them
 //! rendered, with the syntax of the element under the cursor visible.
+//! Tables, code blocks and images are drawn as widgets by the app's
+//! [`RenderWidget`] until the cursor enters them.
 
 mod decoration;
 mod display_map;
@@ -25,9 +27,9 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 
-pub use self::decoration::{Link, LinkKind};
+pub use self::decoration::{Link, LinkKind, RenderWidget};
 use self::{
-    decoration::{Decorations, Decorator},
+    decoration::{Checkbox, Decorations, Decorator},
     element::EditorElement,
     layout::{ShapeCache, ShapeKey, ShapeStyle, TextLayout},
     markdown::Markdown,
@@ -184,12 +186,17 @@ pub struct Editor {
     scroll_y: Pixels,
     /// Scroll the cursor into view on the next frame.
     autoscroll: bool,
+    /// Where the cursor's line was on screen before it moved.
+    anchor: Option<ScrollAnchor>,
     is_selecting: bool,
     /// Layout from the last frame, for mapping between offsets and positions.
     layout: Option<Rc<TextLayout>>,
     shape_cache: ShapeCache,
     /// Bumped whenever another document is shown.
     document_generation: u64,
+    /// Whether languages with a decorator are shown live (rendered), not
+    /// as plain source.
+    live: bool,
     /// How the text is shown; empty for languages without a decorator.
     decorations: Rc<Decorations>,
     /// Document generation, revision and decorator the decorations were
@@ -197,9 +204,29 @@ pub struct Editor {
     decorated: Option<(u64, u64, Option<DecoratorKind>)>,
     /// Bumped whenever the decorations are made anew.
     decorations_version: u64,
+    render_widget: RenderWidget,
     find_bar: Entity<FindBar>,
     find: FindState,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A source offset and how far below the top of the text area it was
+/// shown, before the selection moved. Moving the selection opens and
+/// closes nodes, and with them the height of the lines above it changes
+/// (a code block becomes a widget); the next frame scrolls so the offset
+/// is shown at the same height again, and the text doesn't jump.
+struct ScrollAnchor {
+    document: u64,
+    revision: u64,
+    offset: usize,
+    y: Pixels,
+}
+
+impl ScrollAnchor {
+    /// Whether the anchor belongs to the text laid out with `key`.
+    fn is_for(&self, key: &ShapeKey) -> bool {
+        (self.document, self.revision) == (key.document, key.revision)
+    }
 }
 
 /// Which [`Decorator`] a document is shown with.
@@ -276,7 +303,8 @@ impl Focusable for Editor {
 }
 
 impl Editor {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Widgets (tables, code blocks, images) are drawn by `render_widget`.
+    pub fn new(render_widget: RenderWidget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let find_bar = cx.new(FindBar::new);
         let subscription = cx.subscribe_in(&find_bar, window, Self::on_find_event);
         Self {
@@ -285,13 +313,16 @@ impl Editor {
             goal_x: None,
             scroll_y: px(0.),
             autoscroll: false,
+            anchor: None,
             is_selecting: false,
             layout: None,
             shape_cache: ShapeCache::default(),
             document_generation: 0,
+            live: true,
             decorations: Rc::default(),
             decorated: None,
             decorations_version: 0,
+            render_widget,
             find_bar,
             find: FindState::default(),
             _subscriptions: vec![subscription],
@@ -345,6 +376,19 @@ impl Editor {
         self.document.disk_version = version;
     }
 
+    #[cfg(test)]
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Shows the text live (rendered) or as plain source.
+    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        if self.live != live {
+            self.live = live;
+            cx.notify();
+        }
+    }
+
     fn buffer(&self) -> &Buffer {
         &self.document.buffer
     }
@@ -353,8 +397,36 @@ impl Editor {
     fn change(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Buffer)) {
         f(&mut self.document.buffer);
         self.goal_x = None;
+        // Several moves before a frame (key repeat): `self.layout` may
+        // already have been rebuilt for an earlier move and was never on
+        // screen, so the first move's anchor is kept; it still refers to
+        // what is shown.
+        let (document, revision) = (self.document_generation, self.buffer().revision());
+        self.anchor = match self.anchor.take() {
+            Some(anchor) if (anchor.document, anchor.revision) == (document, revision) => {
+                Some(anchor)
+            }
+            _ => self.anchor_at_cursor(),
+        };
         self.reveal_cursor(cx);
         self.refresh_matches(cx);
+    }
+
+    /// Where the last frame showed the cursor, if the text is still the
+    /// one laid out then; after an edit the lines move anyway.
+    fn anchor_at_cursor(&self) -> Option<ScrollAnchor> {
+        let layout = self.layout.as_ref()?;
+        let (document, revision) = (self.document_generation, self.buffer().revision());
+        if (layout.key.document, layout.key.revision) != (document, revision) {
+            return None;
+        }
+        let offset = self.buffer().cursor();
+        Some(ScrollAnchor {
+            document,
+            revision,
+            offset,
+            y: layout.position_for_offset(offset).y - layout.scroll_y,
+        })
     }
 
     fn reveal_cursor(&mut self, cx: &mut Context<Self>) {
@@ -371,7 +443,7 @@ impl Editor {
     /// Decorates the text again if it changed since the decorations were
     /// made. Parsing runs synchronously; it is fast enough for every edit.
     fn refresh_decorations(&mut self) {
-        let kind = DecoratorKind::for_document(&self.document);
+        let kind = DecoratorKind::for_document(&self.document).filter(|_| self.live);
         let wanted = (self.document_generation, self.buffer().revision(), kind);
         if self.decorated == Some(wanted) {
             return;
@@ -423,7 +495,9 @@ impl Editor {
     }
 
     /// One visual row up or down, keeping the goal column. Above the first
-    /// row is the start of the text, below the last row its end.
+    /// row is the start of the text, below the last row its end. A widget
+    /// counts as one row: the cursor enters it at the side it comes from,
+    /// which opens it, so no widget is skipped unseen.
     fn move_vertically(
         &mut self,
         up: bool,
@@ -444,7 +518,14 @@ impl Editor {
             layout.row_below(cursor)
         };
         let offset = match target {
-            Some(row) => layout.offset_for_position(point(x, (row.start + row.end) / 2.)),
+            Some(row) => {
+                let middle = (row.start + row.end) / 2.;
+                match layout.widget_at(middle) {
+                    Some(widget) if up => widget.end,
+                    Some(widget) => widget.start,
+                    None => layout.offset_for_position(point(x, middle)),
+                }
+            }
             None if up => 0,
             None => self.buffer().text().len(),
         };
@@ -700,6 +781,12 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+        if !event.modifiers.secondary()
+            && !event.modifiers.shift
+            && let Some(checkbox) = self.checkbox_at(event.position, window)
+        {
+            return self.toggle(checkbox, cx);
+        }
         let offset = self.offset_for_mouse(event.position, window);
         // Cmd/Ctrl+click follows a link; a plain click places the cursor.
         if event.modifiers.secondary()
@@ -708,8 +795,53 @@ impl Editor {
             cx.emit(EditorEvent::FollowLink(link.clone()));
             return;
         }
+        // Cmd/Ctrl+click on a widget is the widget's: its links follow
+        // themselves on mouse up, which needs it to stay closed until then.
+        if event.modifiers.secondary()
+            && self.layout(window).is_some_and(|layout| {
+                layout
+                    .widget_at(layout.window_to_content(event.position).y)
+                    .is_some()
+            })
+        {
+            return;
+        }
         self.is_selecting = true;
         self.change(cx, |buffer| buffer.move_to(offset, event.modifiers.shift));
+    }
+
+    /// The checkbox of a closed node shown at `position`, in window
+    /// coordinates.
+    fn checkbox_at(&mut self, position: Point<Pixels>, window: &mut Window) -> Option<Checkbox> {
+        let layout = self.layout(window)?;
+        let position = layout.window_to_content(position);
+        self.decorations
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| layout.key.open.binary_search(ix).is_err())
+            .filter_map(|(_, node)| node.checkbox.as_ref())
+            .find(|checkbox| {
+                let start = layout.position_for_offset(checkbox.range.start);
+                let end = layout.position_for_offset(checkbox.range.end);
+                let bottom = start.y + layout.row_height_for_offset(checkbox.range.start);
+                start.y == end.y
+                    && (start.x..end.x).contains(&position.x)
+                    && (start.y..bottom).contains(&position.y)
+            })
+            .cloned()
+    }
+
+    /// Ticks or unticks a checkbox, as an undo step of its own. The cursor
+    /// stays where it is, so the item stays closed.
+    fn toggle(&mut self, checkbox: Checkbox, cx: &mut Context<Self>) {
+        self.document.buffer.replace_ranges(
+            vec![(checkbox.range, checkbox.toggled.to_string())],
+            AfterReplace::KeepSelection,
+        );
+        self.goal_x = None;
+        self.refresh_matches(cx);
+        cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -983,6 +1115,16 @@ mod tests {
         text: &str,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        file_with_widgets(path, text, |_| test_widget(), cx)
+    }
+
+    /// Like [`file_with`], with widgets drawn by what `widgets` returns.
+    fn file_with_widgets<'a>(
+        path: Option<&str>,
+        text: &str,
+        widgets: impl FnOnce(&mut App) -> RenderWidget + 'static,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
         let path = path.map(|path| RelPath::new(path).expect("valid path"));
         cx.update(|cx| {
             bind_keys(cx);
@@ -990,7 +1132,7 @@ mod tests {
         });
         let text = text.to_string();
         let (editor, cx) = cx.add_window_view(move |window, cx| {
-            let mut editor = Editor::new(window, cx);
+            let mut editor = Editor::new(widgets(cx), window, cx);
             let document = Document {
                 buffer: Buffer::from_file(&text),
                 path,
@@ -1002,6 +1144,17 @@ mod tests {
         });
         cx.run_until_parked();
         (editor, cx)
+    }
+
+    /// Height of each source line in a [`test_widget`].
+    const WIDGET_LINE: f32 = 10.;
+
+    /// Draws a widget as a box [`WIDGET_LINE`] high per source line.
+    fn test_widget() -> RenderWidget {
+        Rc::new(|source, _, _| {
+            let lines = source.lines().count() as f32;
+            div().w_full().h(px(WIDGET_LINE * lines)).into_any_element()
+        })
     }
 
     fn text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
@@ -1253,6 +1406,192 @@ mod tests {
         cx.simulate_keystrokes("right right");
         assert_eq!(cursor(&editor, cx), 3, "at the node's start");
         assert_eq!(shown_line(&editor, 0, cx), "ab *c*");
+    }
+
+    /// A note with a code block on lines 2 to 4 (offsets 7..19).
+    const CODE: &str = "intro\n\n```\ncode\n```\n\nend";
+    const CODE_BLOCK: Range<usize> = 7..19;
+
+    /// Whether display line `ix` is a widget, and its height.
+    fn widget_line(
+        editor: &Entity<Editor>,
+        ix: usize,
+        cx: &mut VisualTestContext,
+    ) -> Option<Pixels> {
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let line = &layout.lines[ix];
+            line.widget.then_some(line.line_height)
+        })
+    }
+
+    #[gpui::test]
+    fn a_closed_block_is_a_widget_until_a_click_opens_it(cx: &mut TestAppContext) {
+        let (editor, cx) = file_with(Some("note.md"), CODE, cx);
+        move_cursor(&editor, CODE.len(), cx);
+        cx.run_until_parked();
+        assert_eq!(
+            widget_line(&editor, 2, cx),
+            Some(px(WIDGET_LINE * 3.)),
+            "measured"
+        );
+        assert_eq!(shown_line(&editor, 3, cx), "", "the line after it");
+
+        let on_widget = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let line = &layout.lines[2];
+            layout.content_to_window(point(px(50.), line.top + line.height() / 2.))
+        });
+        cx.simulate_click(on_widget, gpui::Modifiers::none());
+        assert_eq!(cursor(&editor, cx), CODE_BLOCK.start, "at its start");
+        assert_eq!(widget_line(&editor, 2, cx), None);
+        assert_eq!(shown_line(&editor, 2, cx), "```", "its source");
+    }
+
+    #[gpui::test]
+    fn a_secondary_click_leaves_a_widget_to_its_links(cx: &mut TestAppContext) {
+        let (editor, cx) = file_with(Some("note.md"), CODE, cx);
+        move_cursor(&editor, CODE.len(), cx);
+        cx.run_until_parked();
+        let on_widget = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            let line = &layout.lines[2];
+            layout.content_to_window(point(px(50.), line.top + line.height() / 2.))
+        });
+        cx.simulate_click(on_widget, gpui::Modifiers::secondary_key());
+        assert_eq!(cursor(&editor, cx), CODE.len(), "the cursor stayed");
+        assert!(widget_line(&editor, 2, cx).is_some(), "still closed");
+    }
+
+    /// Every widget of the Markdown preview's sample document, drawn by
+    /// the preview's renderer as in the app, is laid out and measured.
+    #[gpui::test]
+    fn the_preview_draws_the_widgets(cx: &mut TestAppContext) {
+        const SAMPLE: &str = "# Title\n\n*a* **b** ~~c~~ `d` [web](https://x.org) [[Note]]\n\n\
+            - one\n  - two\n1. three\n- [ ] four\n- [x] five\n\n> quote\n> > deeper\n\n\
+            ```rust\nfn x() {}\n```\n\n| a | b |\n|:-:|--:|\n| 1 |\n\n---\n\n<div>html</div>\n\n\
+            text ![alt](img/a.png) more ![[b.png|80]] ![x](https://x.org/a.png)\n\n###### small\n";
+        let markdown = |cx: &mut App| -> RenderWidget {
+            let colors = theme::markdown_colors();
+            let preview = cx.new(|_| markdown_gpui::Preview::new("/nowhere".into(), colors));
+            Rc::new(move |source, window, cx| {
+                preview.update(cx, |preview, cx| preview.render_block(source, window, cx))
+            })
+        };
+        let (editor, cx) = file_with_widgets(Some("a.md"), SAMPLE, markdown, cx);
+        move_cursor(&editor, SAMPLE.len(), cx);
+        cx.run_until_parked();
+        let widgets = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            layout
+                .lines
+                .iter()
+                .filter(|line| line.widget)
+                .map(|line| line.line_height)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(widgets.len(), 3, "the code block, the table, the images");
+        let row = editor.read_with(cx, |editor, _| {
+            editor.layout.as_ref().unwrap().key.line_height
+        });
+        for height in widgets {
+            assert!(
+                height > row,
+                "measured, not the one-row placeholder: {height:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn up_and_down_enter_a_widget_at_the_side_they_come_from(cx: &mut TestAppContext) {
+        let (editor, cx) = file_with(Some("note.md"), CODE, cx);
+        move_cursor(&editor, CODE.len(), cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up");
+        assert!(widget_line(&editor, 2, cx).is_some(), "still closed");
+        cx.simulate_keystrokes("up");
+        assert_eq!(cursor(&editor, cx), CODE_BLOCK.end, "at its end");
+        assert_eq!(shown_line(&editor, 4, cx), "```", "open");
+
+        move_cursor(&editor, 0, cx);
+        cx.run_until_parked();
+        assert!(widget_line(&editor, 2, cx).is_some(), "closed again");
+        cx.simulate_keystrokes("down down");
+        assert_eq!(cursor(&editor, cx), CODE_BLOCK.start, "at its start");
+        assert_eq!(shown_line(&editor, 2, cx), "```", "open");
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            &CODE[cursor(&editor, cx)..][..4],
+            "code",
+            "on to its next line"
+        );
+    }
+
+    #[gpui::test]
+    fn the_clicked_line_stays_put_when_a_block_above_it_closes(cx: &mut TestAppContext) {
+        let code: String = (0..30).map(|i| format!("let x{i} = {i};\n")).collect();
+        let lines: String = (0..60).map(|i| format!("line {i}\n\n")).collect();
+        let text = format!("```\n{code}```\n\n{lines}");
+        let (editor, cx) = file_with(Some("note.md"), &text, cx);
+        move_cursor(&editor, 10, cx);
+        cx.run_until_parked();
+        assert!(
+            widget_line(&editor, 0, cx).is_none(),
+            "the cursor opened it"
+        );
+        editor.update(cx, |editor, cx| {
+            editor.scroll_y = px(900.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // A line a bit below the top of the text area.
+        let target = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            layout.offset_for_position(point(px(1.), layout.scroll_y + px(60.)))
+        });
+        assert!(
+            target > text.find("line").expect("in text"),
+            "below the block"
+        );
+        let before = window_position(&editor, target, cx);
+        cx.simulate_click(before, gpui::Modifiers::none());
+        assert_eq!(cursor(&editor, cx), target);
+        assert!(widget_line(&editor, 0, cx).is_some(), "the block closed");
+        assert_eq!(window_position(&editor, target, cx), before);
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_checkbox_toggles_it(cx: &mut TestAppContext) {
+        let task = "- [ ] task\n\nend";
+        let (editor, cx) = file_with(Some("note.md"), task, cx);
+        move_cursor(&editor, task.len(), cx);
+        cx.run_until_parked();
+        assert_eq!(shown_line(&editor, 0, cx), "☐ task");
+
+        let on_box = window_position(&editor, "- ".len(), cx);
+        cx.simulate_click(on_box, gpui::Modifiers::none());
+        assert_eq!(text(&editor, cx), "- [x] task\n\nend");
+        assert_eq!(cursor(&editor, cx), task.len(), "the cursor stayed");
+        assert_eq!(shown_line(&editor, 0, cx), "☑ task");
+
+        cx.simulate_click(on_box, gpui::Modifiers::none());
+        assert_eq!(text(&editor, cx), task, "unticked");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&editor, cx), "- [x] task\n\nend", "one undo step each");
+
+        let on_text = window_position(&editor, task.find("task").expect("in text"), cx);
+        cx.simulate_click(on_text, gpui::Modifiers::none());
+        assert_eq!(
+            text(&editor, cx),
+            "- [x] task\n\nend",
+            "the text isn't the box"
+        );
+        assert_eq!(
+            shown_line(&editor, 0, cx),
+            "- [x] task",
+            "it opened the item"
+        );
     }
 
     #[gpui::test]

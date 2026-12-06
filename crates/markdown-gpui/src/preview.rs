@@ -4,8 +4,8 @@
 use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui::{
-    Context, EventEmitter, ListAlignment, ListOffset, ListState, Render, Task, Window, div, list,
-    prelude::*, px, rgb,
+    AnyElement, Context, EventEmitter, ListAlignment, ListOffset, ListState, Render, Task, Window,
+    div, list, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -196,6 +196,41 @@ impl Preview {
             links::resolve_url(&link.dest, current)
         };
         self.follow(&target, cx);
+    }
+
+    /// Draws `source`, a part of the current document (a table, a code
+    /// block, a paragraph with images), as the preview draws it, for an
+    /// editor showing the document live. Links in it are followed on
+    /// Cmd/Ctrl+click only: a plain click is the editor's.
+    pub fn render_block(
+        &mut self,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = self.source.as_ref().map_or("", |(path, _)| path.as_str());
+        let document = document::parse(source, path, &self.index);
+        let this = cx.weak_entity();
+        let on_link: OnLink = Rc::new(move |target, window, cx| {
+            if window.modifiers().secondary() {
+                this.update(cx, |this, cx| this.follow(target, cx)).ok();
+            }
+        });
+        let colors = self.colors;
+        let font = window.text_style().font();
+        let mut renderer = BlockRenderer::new(colors, &self.root, font, on_link);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(SPACING))
+            .children(
+                document
+                    .blocks
+                    .iter()
+                    .map(|block| renderer.block(block, rgb(colors.text).into(), 0)),
+            )
+            .into_any_element()
     }
 
     /// Follows a clicked link.

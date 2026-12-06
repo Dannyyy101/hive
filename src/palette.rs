@@ -14,6 +14,7 @@ use gpui::{
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
+    notes::ViewMode,
     text, theme, ui_text,
     workspace::{self, FuzzyQuery},
 };
@@ -50,16 +51,27 @@ enum Command {
     Create,
     Delete,
     Save,
+    View(ViewMode),
 }
 
 impl Command {
-    const ALL: [Command; 3] = [Command::Create, Command::Delete, Command::Save];
+    const ALL: [Command; 6] = [
+        Command::Create,
+        Command::Delete,
+        Command::Save,
+        Command::View(ViewMode::Live),
+        Command::View(ViewMode::Source),
+        Command::View(ViewMode::Split),
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Command::Create => ui_text::CMD_CREATE,
             Command::Delete => ui_text::CMD_DELETE,
             Command::Save => ui_text::CMD_SAVE,
+            Command::View(ViewMode::Source) => ui_text::CMD_VIEW_SOURCE,
+            Command::View(ViewMode::Live) => ui_text::CMD_VIEW_LIVE,
+            Command::View(ViewMode::Split) => ui_text::CMD_VIEW_SPLIT,
         }
     }
 
@@ -95,6 +107,8 @@ pub enum PaletteEvent {
     SaveAs(String),
     Save,
     Delete(String),
+    /// Show the open file's language this way.
+    View(ViewMode),
 }
 
 enum Item {
@@ -264,6 +278,9 @@ impl Palette {
                     (Item::Command(Command::Create), _) => self.set_mode(Mode::CreateFile, cx),
                     (Item::Command(Command::Delete), _) => self.set_mode(Mode::PickDelete, cx),
                     (Item::Command(Command::Save), _) => cx.emit(PaletteEvent::Save),
+                    (&Item::Command(Command::View(mode)), _) => {
+                        cx.emit(PaletteEvent::View(mode));
+                    }
                 }
             }
             Mode::CreateFile if !query.is_empty() => cx.emit(PaletteEvent::Create(query)),
