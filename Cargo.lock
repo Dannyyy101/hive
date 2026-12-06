@@ -2963,6 +2963,7 @@ dependencies = [
  "gpui",
  "notify",
  "regex",
+ "tempfile",
  "thiserror 2.0.21",
  "typst-gpui",
  "unicode-segmentation",

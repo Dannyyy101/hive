@@ -1,134 +1,107 @@
-//! Honeycomb geometry: hexagonal cells of different sizes, laid out in an
-//! abstract unit space and scaled to fit whatever bounds they are drawn into.
-//!
-//! The cells are meant to become navigation targets, so besides drawing there
-//! is [`Layout::hit_test`] to map a mouse position back to a cell.
+//! Honeycomb geometry: an axial grid of equal, flat-topped hexagons with
+//! the same [`GAP`] in pixels between every pair of neighbours, scaled to
+//! fit whatever bounds it is drawn into.
 
-use gpui::{Bounds, Pixels, Point, point, px};
+use gpui::{Bounds, Pixels, Point, point, px, size};
 
-const SQRT3_2: f32 = 0.866_025_4;
+const SQRT3: f32 = 1.732_050_8;
 
-/// Edge normals of a flat-topped hexagon (30°, 90°, 150°; y points down).
-/// Every cell shares the orientation, so these three axes are all that's
-/// needed for both point containment and cell-vs-cell overlap checks.
-const NORMALS: [(f32, f32); 3] = [(SQRT3_2, 0.5), (0.0, 1.0), (-SQRT3_2, 0.5)];
+/// Edge normals of a flat-topped hexagon (30°, 90°, 150°; y points down);
+/// a point is inside if its distance along all three is within the
+/// apothem.
+const NORMALS: [(f32, f32); 3] = [(SQRT3 / 2.0, 0.5), (0.0, 1.0), (-SQRT3 / 2.0, 0.5)];
 
-/// One flat-topped hexagon, in layout units.
-#[derive(Clone, Copy, Debug)]
-pub struct Hex {
-    pub center: (f32, f32),
-    /// Center-to-corner distance.
-    pub radius: f32,
+/// Space between facing edges of neighbouring tiles, whatever the scale.
+pub const GAP: Pixels = px(10.);
+
+/// How tall the box for a tile's content is, relative to the tile's
+/// radius; its width follows from the hexagon at that height.
+const CONTENT_HEIGHT: f32 = 1.0;
+/// Kept free between a tile's content and its outline.
+const CONTENT_PADDING: f32 = 3.;
+
+/// A cell of the grid, in axial coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub q: i32,
+    pub r: i32,
 }
 
-impl Hex {
-    const fn new(x: f32, y: f32, radius: f32) -> Self {
-        Self {
-            center: (x, y),
-            radius,
+impl Tile {
+    pub const fn new(q: i32, r: i32) -> Self {
+        Self { q, r }
+    }
+
+    /// Center in layout units (one unit = a cell's radius).
+    fn center(self) -> (f32, f32) {
+        let (q, r) = (self.q as f32, self.r as f32);
+        (1.5 * q, SQRT3 * (r + q / 2.0))
+    }
+
+    /// Number of steps from the center cell.
+    fn ring(self) -> i32 {
+        (self.q.abs() + self.r.abs() + (self.q + self.r).abs()) / 2
+    }
+}
+
+// The center and the places around it that hold tiles.
+pub const CENTER: Tile = Tile::new(0, 0);
+pub const UP_RIGHT: Tile = Tile::new(1, -1);
+pub const DOWN: Tile = Tile::new(0, 1);
+pub const UP_LEFT: Tile = Tile::new(-1, 0);
+
+/// The rings around the center that are always fitted onto the screen.
+const FIT_RINGS: i32 = 2;
+
+/// Rings drawn as decoration around the tiles, the first one at the
+/// strongest opacity, the last at the faintest.
+const DECORATION_RINGS: (i32, i32) = (1, 4);
+const DECORATION_OPACITY: (f32, f32) = (0.6, 0.1);
+
+/// The grid cells around the center that are not in `occupied`, each with
+/// an opacity that fades out with the distance from the center.
+pub fn decoration(occupied: &[Tile]) -> Vec<(Tile, f32)> {
+    let (first, last) = DECORATION_RINGS;
+    let (strong, faint) = DECORATION_OPACITY;
+    let mut cells = Vec::new();
+    for q in -last..=last {
+        for r in -last..=last {
+            let cell = Tile::new(q, r);
+            let ring = cell.ring();
+            if ring < first || ring > last || occupied.contains(&cell) {
+                continue;
+            }
+            let t = (ring - first) as f32 / (last - first) as f32;
+            cells.push((cell, strong + (faint - strong) * t));
         }
     }
-
-    /// Center-to-edge distance.
-    fn apothem(&self) -> f32 {
-        self.radius * SQRT3_2
-    }
-
-    fn contains(&self, p: (f32, f32)) -> bool {
-        let d = (p.0 - self.center.0, p.1 - self.center.1);
-        NORMALS
-            .iter()
-            .all(|n| (d.0 * n.0 + d.1 * n.1).abs() <= self.apothem())
-    }
-
-    fn corners(&self) -> [(f32, f32); 6] {
-        std::array::from_fn(|i| {
-            let angle = (i as f32 * 60.0).to_radians();
-            (
-                self.center.0 + self.radius * angle.cos(),
-                self.center.1 + self.radius * angle.sin(),
-            )
-        })
-    }
+    cells
 }
-
-/// Space between the edges of neighbouring cells, in layout units.
-const GAP: f32 = 0.07;
-
-// Directions from a cell's center through the middle of one of its edges.
-const UP: (f32, f32) = (0.0, -1.0);
-const DOWN: (f32, f32) = (0.0, 1.0);
-const UP_RIGHT: (f32, f32) = (SQRT3_2, -0.5);
-const UP_LEFT: (f32, f32) = (-SQRT3_2, -0.5);
-const DOWN_RIGHT: (f32, f32) = (SQRT3_2, 0.5);
-const DOWN_LEFT: (f32, f32) = (-SQRT3_2, 0.5);
-
-/// A cell of `radius` sitting against `parent`'s edge in direction `dir`,
-/// [`GAP`] apart, so the two facing edges run parallel.
-const fn dock(parent: Hex, dir: (f32, f32), radius: f32) -> Hex {
-    let distance = (parent.radius + radius) * SQRT3_2 + GAP;
-    Hex::new(
-        parent.center.0 + dir.0 * distance,
-        parent.center.1 + dir.1 * distance,
-        radius,
-    )
-}
-
-const HUB: Hex = Hex::new(0.0, 0.0, 1.6);
-const MID_UP_RIGHT: Hex = dock(HUB, UP_RIGHT, 1.0);
-const MID_UP_LEFT: Hex = dock(HUB, UP_LEFT, 1.0);
-
-/// Index of the hub in [`CELLS`]; it opens the editor.
-pub const HUB_INDEX: usize = 0;
-
-/// The cells on screen: one large hub, medium cells docked to it, small ones
-/// filling in.
-pub const CELLS: &[Hex] = &[
-    HUB,
-    MID_UP_RIGHT,
-    MID_UP_LEFT,
-    dock(HUB, DOWN_LEFT, 1.0),
-    dock(HUB, UP, 1.0),
-    dock(HUB, DOWN_RIGHT, 0.6),
-    dock(HUB, DOWN, 0.6),
-    dock(MID_UP_LEFT, DOWN_LEFT, 0.6),
-    dock(MID_UP_RIGHT, UP_RIGHT, 0.4),
-];
-
-/// Share of the available space the comb takes up; the rest stays empty
-/// around it.
-const FILL: f32 = 0.7;
 
 /// Maps layout units to pixels for a given set of bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     origin: Point<Pixels>,
+    /// Pixels per layout unit.
     scale: f32,
 }
 
 impl Layout {
-    /// Fits all [`CELLS`] into `bounds`, centered, scaled down by [`FILL`]
-    /// and leaving at least `padding` free on
-    /// every side.
+    /// Fits the first [`FIT_RINGS`] rings around the center into `bounds`,
+    /// centered, leaving at least `padding` free on every side. Decoration
+    /// further out may reach beyond.
     pub fn fit(bounds: Bounds<Pixels>, padding: Pixels) -> Self {
-        let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
-        let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
-        for hex in CELLS {
-            min_x = min_x.min(hex.center.0 - hex.radius);
-            max_x = max_x.max(hex.center.0 + hex.radius);
-            min_y = min_y.min(hex.center.1 - hex.apothem());
-            max_y = max_y.max(hex.center.1 + hex.apothem());
-        }
+        // The outermost fitted ring reaches this far from the center: its
+        // corners sideways, its flat edges up and down.
+        let half_width = 1.5 * FIT_RINGS as f32 + 1.0;
+        let half_height = SQRT3 * (FIT_RINGS as f32 + 0.5);
 
         let padding = f32::from(padding);
         let width = (f32::from(bounds.size.width) - 2.0 * padding).max(1.0);
         let height = (f32::from(bounds.size.height) - 2.0 * padding).max(1.0);
-        let scale = FILL * (width / (max_x - min_x)).min(height / (max_y - min_y));
-
-        let center = bounds.center();
-        let mid = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+        let scale = (width / (2.0 * half_width)).min(height / (2.0 * half_height));
         Self {
-            origin: point(center.x - px(mid.0 * scale), center.y - px(mid.1 * scale)),
+            origin: bounds.center(),
             scale,
         }
     }
@@ -140,22 +113,65 @@ impl Layout {
         )
     }
 
-    fn to_units(self, p: Point<Pixels>) -> (f32, f32) {
-        (
-            f32::from(p.x - self.origin.x) / self.scale,
-            f32::from(p.y - self.origin.y) / self.scale,
+    /// Center-to-corner distance of a tile as drawn: its grid cell shrunk
+    /// by half the gap on every edge.
+    fn radius(self) -> f32 {
+        (self.scale - f32::from(GAP) / SQRT3).max(0.0)
+    }
+
+    /// Corner points of `tile` in window coordinates.
+    pub fn corners(&self, tile: Tile) -> [Point<Pixels>; 6] {
+        let center = self.to_screen(tile.center());
+        let radius = self.radius();
+        std::array::from_fn(|i| {
+            let angle = (i as f32 * 60.0).to_radians();
+            point(
+                center.x + px(radius * angle.cos()),
+                center.y + px(radius * angle.sin()),
+            )
+        })
+    }
+
+    /// Smallest box around `tile`, in window coordinates.
+    pub fn bounds(&self, tile: Tile) -> Bounds<Pixels> {
+        let radius = self.radius();
+        self.centered_box(tile, radius, radius * SQRT3 / 2.0)
+    }
+
+    /// Where `tile`'s content goes, in window coordinates: a centered box
+    /// as wide as the hexagon allows at that height, minus some padding.
+    pub fn content_box(&self, tile: Tile) -> Bounds<Pixels> {
+        let radius = self.radius();
+        let half_height = radius * CONTENT_HEIGHT / 2.0;
+        // The slanted edges run inwards by 1/√3 of the height gained.
+        let half_width = radius - half_height / SQRT3;
+        self.centered_box(
+            tile,
+            (half_width - CONTENT_PADDING).max(0.0),
+            (half_height - CONTENT_PADDING).max(0.0),
         )
     }
 
-    /// Corner points of `hex` in window coordinates.
-    pub fn corners(&self, hex: &Hex) -> [Point<Pixels>; 6] {
-        hex.corners().map(|c| self.to_screen(c))
+    fn centered_box(&self, tile: Tile, half_width: f32, half_height: f32) -> Bounds<Pixels> {
+        let center = self.to_screen(tile.center());
+        Bounds::new(
+            center - point(px(half_width), px(half_height)),
+            size(px(2.0 * half_width), px(2.0 * half_height)),
+        )
     }
 
-    /// Index into [`CELLS`] of the cell under `position`, if any.
-    pub fn hit_test(&self, position: Point<Pixels>) -> Option<usize> {
-        let p = self.to_units(position);
-        CELLS.iter().position(|hex| hex.contains(p))
+    /// Whether `position` lies on `tile` as drawn (not in the gap around
+    /// it).
+    pub fn contains(&self, tile: Tile, position: Point<Pixels>) -> bool {
+        let center = self.to_screen(tile.center());
+        let d = (
+            f32::from(position.x - center.x),
+            f32::from(position.y - center.y),
+        );
+        let apothem = self.radius() * SQRT3 / 2.0;
+        NORMALS
+            .iter()
+            .all(|n| (d.0 * n.0 + d.1 * n.1).abs() <= apothem)
     }
 }
 
@@ -163,31 +179,68 @@ impl Layout {
 mod tests {
     use super::*;
 
-    /// Separating-axis test; all cells share orientation, so the three edge
-    /// normals are the only candidate axes.
-    fn overlap(a: &Hex, b: &Hex) -> bool {
-        let d = (b.center.0 - a.center.0, b.center.1 - a.center.1);
-        NORMALS
-            .iter()
-            .all(|n| (d.0 * n.0 + d.1 * n.1).abs() < a.apothem() + b.apothem())
+    const UP: Tile = Tile::new(0, -1);
+    const DOWN_LEFT: Tile = Tile::new(-1, 1);
+    const AROUND: [Tile; 6] = [UP, UP_RIGHT, Tile::new(1, 0), DOWN, DOWN_LEFT, UP_LEFT];
+
+    fn layout() -> Layout {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1040.), px(680.)));
+        Layout::fit(bounds, px(8.))
     }
 
     #[test]
-    fn cells_do_not_overlap() {
-        for (i, a) in CELLS.iter().enumerate() {
-            for (j, b) in CELLS.iter().enumerate().skip(i + 1) {
-                assert!(!overlap(a, b), "cells {i} and {j} overlap");
+    fn neighbours_are_one_gap_apart() {
+        let layout = layout();
+        let center = layout.to_screen(CENTER.center());
+        let apothem = layout.radius() * SQRT3 / 2.0;
+        for tile in AROUND {
+            let other = layout.to_screen(tile.center());
+            let (dx, dy) = (f32::from(other.x - center.x), f32::from(other.y - center.y));
+            let distance = (dx * dx + dy * dy).sqrt();
+            assert!((distance - (2.0 * apothem + f32::from(GAP))).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn decoration_fills_the_free_grid_and_fades_out() {
+        let cells = decoration(&[CENTER, DOWN]);
+        let opacity = |cell: Tile| cells.iter().find(|(c, _)| *c == cell).map(|(_, o)| *o);
+        assert_eq!(opacity(CENTER), None);
+        assert_eq!(opacity(DOWN), None);
+        let (near, middle, far) = (
+            opacity(UP).unwrap(),
+            opacity(Tile::new(0, -2)).unwrap(),
+            opacity(Tile::new(0, -4)).unwrap(),
+        );
+        assert!(near > middle && middle > far);
+    }
+
+    #[test]
+    fn content_stays_inside_its_tile() {
+        let layout = layout();
+        for tile in [CENTER, UP, DOWN_LEFT] {
+            let content = layout.content_box(tile);
+            for corner in [
+                content.origin,
+                content.top_right(),
+                content.bottom_left(),
+                content.bottom_right(),
+            ] {
+                assert!(layout.contains(tile, corner), "{tile:?}");
             }
         }
     }
 
     #[test]
-    fn hit_test_finds_cell_centers() {
-        let bounds = Bounds::new(point(px(0.), px(0.)), gpui::size(px(800.), px(600.)));
-        let layout = Layout::fit(bounds, px(24.));
-        for (i, hex) in CELLS.iter().enumerate() {
-            assert_eq!(layout.hit_test(layout.to_screen(hex.center)), Some(i));
-        }
-        assert_eq!(layout.hit_test(point(px(1.), px(1.))), None);
+    fn the_gap_belongs_to_no_tile() {
+        let layout = layout();
+        let center = layout.to_screen(CENTER.center());
+        let up = layout.to_screen(UP.center());
+        assert!(layout.contains(CENTER, center));
+        assert!(layout.contains(UP, up));
+
+        let between = point(center.x, (center.y + up.y) / 2.0);
+        assert!(!layout.contains(CENTER, between));
+        assert!(!layout.contains(UP, between));
     }
 }

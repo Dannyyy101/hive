@@ -44,15 +44,20 @@ incremental.
 | Path            | Contents                                           |
 | --------------- | -------------------------------------------------- |
 | `src/main.rs`   | `Application` setup, opens the window              |
-| `src/app.rs`    | `Hive` root view: the comb and the screens it opens |
+| `src/app.rs`    | `Hive` root view: the comb, the module on screen, palette and quitting |
+| `src/comb.rs`   | Honeycomb screen: tiles with module summaries, fading grid, hover, clicks |
+| `src/module.rs` | `Module` trait: name, icon, tint, tile kind, summary, full view |
+| `src/notes.rs`  | Notes module: editor and preview, file operations, changes on disk |
+| `src/placeholder.rs` | Tiles without a module yet: “coming soon” and “+” |
 | `src/editor.rs` | Multi-line text editor (wrapping, selection, IME)  |
 | `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
 | `src/search.rs` | Plain and regex search, replacements, match navigation |
-| `src/honeycomb.rs` | Cell layout, scaling and hit testing            |
+| `src/honeycomb.rs` | Axial hex grid of equal tiles: fixed gap, fading decoration, scaling, hit testing |
 | `src/palette.rs` | Command palette (file finder, commands)          |
 | `src/workspace.rs` | File listing, fuzzy matching, path checks       |
 | `src/text.rs`   | UTF-8 ↔ UTF-16 offset conversion                   |
 | `src/theme.rs`  | Color palette                                      |
+| `src/assets.rs` | Bundled files for GPUI (icons from `assets/icons/`) |
 | `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
 | `assets/logo/`  | App icon: SVGs, `hive.ico` and `generate.py`, which draws both (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
