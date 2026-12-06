@@ -94,8 +94,8 @@ Release builds don't use a cache, so expect about 30 minutes.
 Open the draft under *Releases* and check it:
 
 - the notes read well, and
-- at least one archive starts: download it, unpack it and run it with a
-  folder (`hive path/to/folder`, or `open Hive.app --args path/to/folder`).
+- at least one archive starts: download it, unpack it and open it like a
+  user would (double-click), then choose a folder on the welcome screen.
 
 Then click **Publish release**.
 
