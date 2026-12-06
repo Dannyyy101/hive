@@ -69,7 +69,7 @@ row (in a wrapped paragraph: the wrap), `Cmd+↑/↓` for the start / end of
 the document (with `Shift` to select) and `Cmd+Backspace` / `Cmd+Delete`
 to delete to the row's start / end.
 
-Opening a `.typ` file shows a live preview to the right of the editor; it
+A `.typ` file can be shown with a preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing. The source in
 the editor is syntax-highlighted, and what the compiler complains about is
 underlined with a wavy line (red for errors, amber for warnings); a
@@ -92,7 +92,7 @@ code block, or moving into it with the arrow keys, opens it. Task
 checkboxes tick and untick with a click. `Ctrl+Click` (`Cmd+Click` on
 macOS) on a link follows it like a click in the preview.
 
-`.typ` files can be edited live too: the document is compiled to the
+`.typ` files are edited live by default too: the document is compiled to the
 width of the editor, and every block (a paragraph, a heading, a list
 item, an equation, a figure) is shown as its slice of the real document,
 with numbering, references and show rules intact. The block under the
@@ -102,9 +102,8 @@ cursor at that word in the source; rules and bindings without output of their ow
 out in the order of the source (columns, floats), they are shown as one.
 
 The palette's *View* commands switch the open file's language between
-*Live*, *Source* (plain text) and *Split* (plain text beside the preview).
-Markdown starts in *Live*, Typst in *Split* until its live view has proven
-itself.
+*Live*, *Source* (plain text) and *Split* (plain text beside the preview);
+the view shown is marked *current*. Both languages start in *Live*.
 
 First build pulls in the whole GPUI tree and takes a while; later builds are
 incremental.

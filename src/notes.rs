@@ -62,7 +62,6 @@ pub struct Notes {
     /// files in the split view. It also draws the live editor's widgets.
     markdown: Entity<MarkdownPreview>,
     markdown_view: ViewMode,
-    /// Split until editing Typst live has proven itself.
     typst_view: ViewMode,
     /// File and editor revision a preview was last given, so it only
     /// updates on actual edits.
@@ -143,7 +142,7 @@ impl Notes {
             preview,
             markdown,
             markdown_view: ViewMode::Live,
-            typst_view: ViewMode::Split,
+            typst_view: ViewMode::Live,
             previewed: None,
             files_stale: true,
             known_files: None,
@@ -719,7 +718,7 @@ mod tests {
         assert_eq!(state(&notes, cx), (Some(ViewMode::Split), false));
 
         notes.update(cx, |notes, cx| notes.open_file(&path("b.typ"), cx));
-        assert_eq!(state(&notes, cx), (Some(ViewMode::Split), false));
+        assert_eq!(state(&notes, cx), (Some(ViewMode::Live), true));
         notes.update(cx, |notes, cx| notes.set_view(ViewMode::Source, cx));
         notes.update(cx, |notes, cx| notes.open_file(&path("a.md"), cx));
         assert_eq!(
