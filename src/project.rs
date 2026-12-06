@@ -182,6 +182,14 @@ impl Project {
         paths
     }
 
+    /// Number of [`Project::unsaved`] files, without collecting them.
+    pub fn unsaved_count(&self) -> usize {
+        self.parked
+            .values()
+            .filter(|doc| doc.buffer.is_dirty())
+            .count()
+    }
+
     /// Forgets the parked buffer of `path` if it has no unsaved changes,
     /// so the next open reads the file again. Dirty buffers stay; saving
     /// them notices the conflict.

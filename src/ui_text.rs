@@ -17,9 +17,19 @@ const ALT: &str = if cfg!(target_os = "macos") {
     "Alt+"
 };
 
-// --- Editor screen -------------------------------------------------------------
+// --- Comb and modules ----------------------------------------------------------
 
 pub const BACK_TO_COMB: &str = "← Comb";
+pub const NOTES: &str = "Notes";
+pub const CALENDAR: &str = "Calendar";
+pub const GITHUB: &str = "GitHub";
+pub const PLACEHOLDER_HINT: &str = "Coming soon – Esc goes back to the comb.";
+pub const ADD_MODULE: &str = "Add a module";
+pub const ADD_MODULE_HINT: &str =
+    "Choosing modules comes with the settings – Esc goes back to the comb.";
+
+// --- Editor screen -------------------------------------------------------------
+
 pub const UNTITLED: &str = "Untitled";
 
 pub fn unsaved_elsewhere(count: usize) -> String {
