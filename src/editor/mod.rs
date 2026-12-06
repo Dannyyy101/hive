@@ -754,6 +754,21 @@ impl Editor {
             .update(cx, |bar, cx| bar.set_status(status, cx));
     }
 
+    /// The tint over the closed widget showing `source`, as `0xRRGGBBAA`,
+    /// if it hides something to see: a find match. Selecting the match
+    /// opens the widget.
+    fn widget_mark(&self, source: &Range<usize>) -> Option<u32> {
+        let intersects = |ranges: &[Range<usize>]| {
+            let first = ranges.partition_point(|range| range.end <= source.start);
+            ranges
+                .get(first)
+                .is_some_and(|range| range.start < source.end)
+        };
+        let key = (self.document_generation, self.buffer().revision());
+        let found = self.find.open && self.find.searched == Some(key);
+        (found && intersects(&self.find.matches)).then_some(theme::MATCH)
+    }
+
     /// Selects match `ix` (which makes it the active one) and scrolls it
     /// into view.
     fn select_match(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -1896,6 +1911,27 @@ mod tests {
         );
         cx.simulate_keystrokes("enter");
         assert_eq!(selection(&editor, cx), 0..3, "wraps around");
+    }
+
+    #[gpui::test]
+    fn a_match_in_a_widget_marks_it_until_selecting_the_match_opens_it(cx: &mut TestAppContext) {
+        const TEXT: &str = "code\n\n```\ncode\n```\n";
+        let block = 6..18;
+        let (editor, cx) = file_with(Some("note.md"), TEXT, cx);
+        let mark = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.widget_mark(&block))
+        };
+        assert_eq!(mark(&editor, cx), None, "nothing searched");
+
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("code");
+        assert_eq!(selection(&editor, cx), 0..4, "the match before it");
+        assert!(widget_line(&editor, 2, cx).is_some(), "still closed");
+        assert_eq!(mark(&editor, cx), Some(theme::MATCH));
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(selection(&editor, cx), 10..14);
+        assert_eq!(widget_line(&editor, 2, cx), None, "open, the match visible");
     }
 
     #[gpui::test]
