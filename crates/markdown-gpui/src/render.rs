@@ -1,7 +1,10 @@
 //! Draws [`Block`]s as GPUI elements: one call per top-level block, so the
 //! preview's list only builds what is on screen.
 
-use std::{path::Path, rc::Rc};
+use std::{
+    path::{Component, Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui::{
     AnyElement, App, Font, FontStyle, FontWeight, Hsla, InteractiveText, IntoElement,
@@ -321,29 +324,61 @@ impl<'a> BlockRenderer<'a> {
 
     fn image(&mut self, image: &Image) -> AnyElement {
         let colors = self.colors;
-        let (source, shown): (Option<gpui::ImageSource>, _) = match &image.source {
-            ImageSource::File(path) => (Some(self.root.join(path).into()), path.clone()),
-            ImageSource::Web(url) => (Some(url.clone().into()), url.clone()),
-            ImageSource::Missing(name) => (None, name.clone()),
+        let label = |shown: &str| -> SharedString {
+            if image.alt.is_empty() {
+                shown.to_string().into()
+            } else {
+                image.alt.clone().into()
+            }
         };
-        let label: SharedString = if image.alt.is_empty() {
-            shown.into()
-        } else {
-            image.alt.clone().into()
-        };
-        let placeholder = move || image_placeholder(colors, label.clone());
-        match source {
-            Some(source) => img(source)
-                .max_w_full()
-                .when_some(image.width, |img, width| img.w(px(width)))
-                .with_fallback(placeholder)
-                .into_any_element(),
-            None => placeholder(),
+        match &image.source {
+            ImageSource::File(path) => {
+                let Some(full) = inside(self.root, path) else {
+                    return image_placeholder(colors, format!("Image not found: {}", label(path)));
+                };
+                let text = format!("Image not found: {}", label(path));
+                img(full)
+                    .max_w_full()
+                    .when_some(image.width, |img, width| img.w(px(width)))
+                    .with_fallback(move || image_placeholder(colors, text.clone()))
+                    .into_any_element()
+            }
+            // Not loaded: opening a document shouldn't contact arbitrary
+            // hosts (tracking pixels, leaking the reader's address). A
+            // click opens the picture in the browser instead.
+            ImageSource::Web(url) => {
+                self.next_id += 1;
+                let target = Target::Web(url.clone());
+                let on_link = self.on_link.clone();
+                div()
+                    .id(self.next_id)
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| on_link(&target, window, cx))
+                    .child(image_placeholder(
+                        colors,
+                        format!("Remote image (click to open): {}", label(url)),
+                    ))
+                    .into_any_element()
+            }
+            ImageSource::Missing(name) => {
+                image_placeholder(colors, format!("Image not found: {}", label(name)))
+            }
         }
     }
 }
 
-fn image_placeholder(colors: Colors, label: SharedString) -> AnyElement {
+/// `path` (root-relative, `/`-separated) under `root`, if it can't name
+/// anything outside: a drive prefix or absolute path would replace `root`
+/// when joined.
+fn inside(root: &Path, path: &str) -> Option<PathBuf> {
+    let relative = Path::new(path);
+    relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+        .then(|| root.join(relative))
+}
+
+fn image_placeholder(colors: Colors, text: String) -> AnyElement {
     div()
         .px_3()
         .py_1()
@@ -352,7 +387,7 @@ fn image_placeholder(colors: Colors, label: SharedString) -> AnyElement {
         .border_color(rgb(colors.border))
         .text_sm()
         .text_color(rgb(colors.muted))
-        .child(format!("Image not found: {label}"))
+        .child(text)
         .into_any_element()
 }
 
@@ -376,4 +411,21 @@ fn checkbox(colors: Colors, done: bool) -> AnyElement {
         })
         .when(!done, |checkbox| checkbox.border_color(rgb(colors.muted)))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_stay_inside_the_root() {
+        let root = Path::new("/root");
+        assert_eq!(inside(root, "a/b.png"), Some(root.join("a/b.png")));
+        assert_eq!(inside(root, "../b.png"), None);
+        assert_eq!(inside(root, "/etc/b.png"), None);
+        if cfg!(windows) {
+            assert_eq!(inside(root, "C:/b.png"), None);
+            assert_eq!(inside(root, "C:b.png"), None);
+        }
+    }
 }
