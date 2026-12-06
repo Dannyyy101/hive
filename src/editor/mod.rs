@@ -32,7 +32,7 @@ use gpui::{
 
 pub use self::decoration::{Language, Link, LinkKind, Syntax, Widget, WidgetRenderer};
 use self::{
-    decoration::{Checkbox, Decorations, Decorator},
+    decoration::{Checkbox, DecoratedNode, Decorations, Decorator, Problem, Style},
     element::EditorElement,
     layout::{ShapeCache, ShapeKey, ShapeStyle, TextLayout},
     markdown::Markdown,
@@ -45,7 +45,7 @@ use crate::{
     search::{self, Matcher},
     text, theme,
 };
-use typst_gpui::BlockMap;
+use typst_gpui::{BlockMap, Diagnosed, Severity};
 
 actions!(
     editor,
@@ -210,6 +210,13 @@ pub struct Editor {
     typst_blocks: Option<Arc<BlockMap>>,
     /// Bumped whenever `typst_blocks` change.
     typst_blocks_version: u64,
+    /// The compiler's last messages about this file.
+    diagnosed: Option<Arc<Diagnosed>>,
+    /// Bumped whenever `diagnosed` changes.
+    diagnosed_version: u64,
+    /// Where the messages point in the current text, sorted by start;
+    /// those about text changed since are left out.
+    problems: Vec<(Range<usize>, Problem)>,
     /// Bumped whenever the decorations are made anew.
     decorations_version: u64,
     widgets: Rc<dyn WidgetRenderer>,
@@ -245,6 +252,7 @@ struct DecorationKey {
     language: Option<Language>,
     live: bool,
     typst_blocks: u64,
+    diagnosed: u64,
 }
 
 /// Files larger than this are shown undecorated: decorating runs on the
@@ -265,6 +273,98 @@ impl Language {
             Some(Self::Markdown)
         } else if path.is_typst() {
             Some(Self::Typst)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where the messages of `diagnosed` point in `text`, sorted by start.
+/// Those about a part changed since it was compiled are left out until it
+/// is compiled again.
+fn problems(diagnosed: &Diagnosed, text: &str) -> Vec<(Range<usize>, Problem)> {
+    let edit = Edit::between(&diagnosed.text, text);
+    let mut problems: Vec<(Range<usize>, Problem)> = diagnosed
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let range = edit.follow(diagnostic.range.clone()?)?;
+            let problem = match diagnostic.severity {
+                Severity::Error => Problem::Error,
+                Severity::Warning => Problem::Warning,
+            };
+            Some((visible(text, range), problem))
+        })
+        .collect();
+    problems.sort_by_key(|(range, _)| range.start);
+    problems
+}
+
+/// `range`, if empty, widened to the character after it (or before it at
+/// the end of a line), so its underline shows.
+fn visible(text: &str, range: Range<usize>) -> Range<usize> {
+    if !range.is_empty() {
+        return range;
+    }
+    let after = text[range.start..].chars().next().filter(|c| *c != '\n');
+    let before = text[..range.start]
+        .chars()
+        .next_back()
+        .filter(|c| *c != '\n');
+    match (after, before) {
+        (Some(c), _) => range.start..range.start + c.len_utf8(),
+        (None, Some(c)) => range.start - c.len_utf8()..range.start,
+        (None, None) => range,
+    }
+}
+
+/// How one text became another: the part between their common start and
+/// end was replaced.
+#[derive(Debug, PartialEq, Eq)]
+struct Edit {
+    /// Where the replaced part starts, in both texts.
+    start: usize,
+    /// Where it ends in the old text and in the new one.
+    old_end: usize,
+    new_end: usize,
+}
+
+impl Edit {
+    fn between(old: &str, new: &str) -> Self {
+        let mut start = old
+            .bytes()
+            .zip(new.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(start) {
+            start -= 1;
+        }
+        let most = old.len().min(new.len()) - start;
+        let mut common_end = old
+            .bytes()
+            .rev()
+            .zip(new.bytes().rev())
+            .take(most)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(old.len() - common_end) {
+            common_end -= 1;
+        }
+        Self {
+            start,
+            old_end: old.len() - common_end,
+            new_end: new.len() - common_end,
+        }
+    }
+
+    /// Where `range` of the old text is in the new one; `None` if it
+    /// reaches into the replaced part.
+    fn follow(&self, range: Range<usize>) -> Option<Range<usize>> {
+        if range.end <= self.start {
+            Some(range)
+        } else if range.start >= self.old_end {
+            let shift = |offset: usize| offset - self.old_end + self.new_end;
+            Some(shift(range.start)..shift(range.end))
         } else {
             None
         }
@@ -339,6 +439,9 @@ impl Editor {
             decorated: None,
             typst_blocks: None,
             typst_blocks_version: 0,
+            diagnosed: None,
+            diagnosed_version: 0,
+            problems: Vec::new(),
             decorations_version: 0,
             widgets,
             find_bar,
@@ -360,6 +463,7 @@ impl Editor {
         self.document_generation += 1;
         // They belong to the previous text.
         self.set_typst_blocks(None, cx);
+        self.set_diagnostics(None, cx);
         self.reveal_cursor(cx);
         let previous = std::mem::replace(&mut self.document, document);
         self.refresh_matches(cx);
@@ -405,6 +509,20 @@ impl Editor {
     pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
         if self.live != live {
             self.live = live;
+            cx.notify();
+        }
+    }
+
+    /// Underlines what the compiler's messages in `diagnosed` point at, as
+    /// far as the text is still the one compiled.
+    pub fn set_diagnostics(&mut self, diagnosed: Option<Arc<Diagnosed>>, cx: &mut Context<Self>) {
+        let same = match (&self.diagnosed, &diagnosed) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            self.diagnosed = diagnosed;
+            self.diagnosed_version += 1;
             cx.notify();
         }
     }
@@ -490,12 +608,13 @@ impl Editor {
             language,
             live: self.live,
             typst_blocks: self.typst_blocks_version,
+            diagnosed: self.diagnosed_version,
         };
         if self.decorated == Some(wanted) {
             return;
         }
         let text = self.buffer().text();
-        self.decorations = Rc::new(match language {
+        let mut decorations = match language {
             Some(Language::Markdown) => Markdown.decorate(text),
             Some(Language::Typst) => Typst {
                 live: self.live,
@@ -503,7 +622,20 @@ impl Editor {
             }
             .decorate(text),
             None => Decorations::default(),
-        });
+        };
+        self.problems = self
+            .diagnosed
+            .as_deref()
+            .map(|diagnosed| problems(diagnosed, text))
+            .unwrap_or_default();
+        decorations
+            .nodes
+            .extend(self.problems.iter().map(|(range, problem)| DecoratedNode {
+                range: range.clone(),
+                styles: vec![(range.clone(), Style::Problem(*problem))],
+                ..DecoratedNode::default()
+            }));
+        self.decorations = Rc::new(decorations);
         self.decorated = Some(wanted);
         self.decorations_version += 1;
     }
@@ -752,6 +884,28 @@ impl Editor {
         };
         self.find_bar
             .update(cx, |bar, cx| bar.set_status(status, cx));
+    }
+
+    /// The tint over the closed widget showing `source`, as `0xRRGGBBAA`,
+    /// if it hides something to see: an error in its source, or else a
+    /// find match. Selecting the match opens the widget.
+    fn widget_mark(&self, source: &Range<usize>) -> Option<u32> {
+        let touches = |range: &Range<usize>| range.start < source.end && source.start < range.end;
+        if self
+            .problems
+            .iter()
+            .any(|(range, problem)| *problem == Problem::Error && touches(range))
+        {
+            return Some(theme::ERROR_MARK);
+        }
+        let key = (self.document_generation, self.buffer().revision());
+        let found = self.find.open && self.find.searched == Some(key);
+        let first = self
+            .find
+            .matches
+            .partition_point(|range| range.end <= source.start);
+        let matched = self.find.matches.get(first).is_some_and(touches);
+        (found && matched).then_some(theme::MATCH)
     }
 
     /// Selects match `ix` (which makes it the active one) and scrolls it
@@ -1896,6 +2050,224 @@ mod tests {
         );
         cx.simulate_keystrokes("enter");
         assert_eq!(selection(&editor, cx), 0..3, "wraps around");
+    }
+
+    #[gpui::test]
+    fn a_match_in_a_widget_marks_it_until_selecting_the_match_opens_it(cx: &mut TestAppContext) {
+        const TEXT: &str = "code\n\n```\ncode\n```\n";
+        let block = 6..18;
+        let (editor, cx) = file_with(Some("note.md"), TEXT, cx);
+        let mark = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.widget_mark(&block))
+        };
+        assert_eq!(mark(&editor, cx), None, "nothing searched");
+
+        cx.simulate_keystrokes("secondary-f");
+        cx.simulate_input("code");
+        assert_eq!(selection(&editor, cx), 0..4, "the match before it");
+        assert!(widget_line(&editor, 2, cx).is_some(), "still closed");
+        assert_eq!(mark(&editor, cx), Some(theme::MATCH));
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(selection(&editor, cx), 10..14);
+        assert_eq!(widget_line(&editor, 2, cx), None, "open, the match visible");
+    }
+
+    /// How long the work done on every keystroke takes for large files:
+    /// decorating the whole text and building the display map, and for
+    /// Typst the compile the live view waits for. Run with
+    /// `cargo test --release -- --ignored --nocapture keystroke_cost`;
+    /// the numbers are in `docs/live-editor.md`.
+    #[test]
+    #[ignore]
+    fn keystroke_cost() {
+        fn time(label: &str, text: &str, decorate: impl Fn(&str) -> Decorations) {
+            let runs = 10;
+            let start = std::time::Instant::now();
+            let mut decorations = Decorations::default();
+            for _ in 0..runs {
+                decorations = decorate(text);
+            }
+            let decorating = start.elapsed() / runs;
+            let open = decorations.open_nodes(&(0..0));
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                display_map::DisplayMap::decorated(text, None, &decorations, &open);
+            }
+            let mapping = start.elapsed() / runs;
+            println!(
+                "{label} {} KB: decorate {decorating:?}, display map {mapping:?}",
+                text.len() / 1024
+            );
+        }
+        let markdown_block = "## Heading\n\nSome *emphasis*, **strong**, `code` and a [link](https://x.org) \
+            in a paragraph long enough to wrap, with [[a wiki link]] too.\n\n\
+            - item one\n- [ ] a task\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn x() {}\n```\n\n";
+        let typst_block = "== Heading\n\nSome _emphasis_, *strong*, `code` and a #link(\"https://x.org\")[link] \
+            in a paragraph long enough to wrap, with $x^2$ inline.\n\n- item one\n- item two\n\n\
+            $ sum_(k=0)^n k $\n\n#figure(rect(width: 1cm), caption: [A box])\n\n";
+        for kb in [100, 500] {
+            let markdown = markdown_block.repeat(kb * 1024 / markdown_block.len());
+            time("Markdown", &markdown, |text| Markdown.decorate(text));
+            let typst = typst_block.repeat(kb * 1024 / typst_block.len());
+            time("Typst source", &typst, |text| {
+                Typst {
+                    live: false,
+                    blocks: None,
+                }
+                .decorate(text)
+            });
+            let start = std::time::Instant::now();
+            let blocks = BlockMap::compile(&typst, 500.);
+            println!(
+                "Typst {} KB: compile and cut into blocks {:?} (in the background)",
+                typst.len() / 1024,
+                start.elapsed()
+            );
+            time("Typst live", &typst, |text| {
+                Typst {
+                    live: true,
+                    blocks: Some(&*blocks),
+                }
+                .decorate(text)
+            });
+        }
+    }
+
+    #[test]
+    fn ranges_follow_an_edit_unless_they_touch_it() {
+        let edit = Edit::between("one two three", "one 2 three");
+        assert_eq!(
+            edit,
+            Edit {
+                start: 4,
+                old_end: 7,
+                new_end: 5
+            }
+        );
+        assert_eq!(edit.follow(0..3), Some(0..3), "before it");
+        assert_eq!(edit.follow(8..13), Some(6..11), "after it");
+        assert_eq!(edit.follow(4..7), None, "the replaced word");
+        assert_eq!(edit.follow(2..5), None, "into it");
+
+        let same = Edit::between("abc", "abc");
+        assert_eq!(same.follow(1..2), Some(1..2));
+        // Only whole characters count as unchanged: ä and ö share a byte.
+        let edit = Edit::between("aä", "aö");
+        assert_eq!((edit.start, edit.old_end), (1, 3));
+    }
+
+    #[test]
+    fn empty_ranges_widen_to_a_character() {
+        assert_eq!(visible("ab\ncd", 1..1), 1..2);
+        assert_eq!(visible("ab\ncd", 2..2), 1..2, "at the end of a line");
+        assert_eq!(visible("ab\ncd", 0..2), 0..2);
+    }
+
+    /// The runs of display line `ix` with a problem, as `(shown text,
+    /// problem)`.
+    fn problems_shown(
+        editor: &Entity<Editor>,
+        ix: usize,
+        cx: &mut VisualTestContext,
+    ) -> Vec<(String, Problem)> {
+        editor.read_with(cx, |editor, _| {
+            let line = &editor.layout.as_ref().expect("laid out").map.lines()[ix];
+            let mut at = 0;
+            let mut shown = Vec::new();
+            for run in &line.runs {
+                if let Some(problem) = run.style.problem {
+                    shown.push((line.text[at..at + run.len].to_string(), problem));
+                }
+                at += run.len;
+            }
+            shown
+        })
+    }
+
+    /// What the compiler said about `text`: `(range, error)` per message.
+    fn diagnosed(text: &str, messages: &[(Range<usize>, bool)]) -> Arc<Diagnosed> {
+        Arc::new(Diagnosed {
+            path: "a.typ".into(),
+            text: text.into(),
+            diagnostics: messages
+                .iter()
+                .map(|(range, error)| typst_gpui::Diagnostic {
+                    severity: if *error {
+                        Severity::Error
+                    } else {
+                        Severity::Warning
+                    },
+                    message: "message".into(),
+                    location: None,
+                    range: Some(range.clone()),
+                })
+                .collect(),
+        })
+    }
+
+    #[gpui::test]
+    fn compile_errors_are_underlined_where_the_text_is_unchanged(cx: &mut TestAppContext) {
+        const TEXT: &str = "#nope(1)\nok $x\n";
+        let (editor, cx) = file_with(Some("a.typ"), TEXT, cx);
+        let messages = diagnosed(
+            TEXT,
+            &[(1..5, true), (TEXT.len() - 1..TEXT.len() - 1, false)],
+        );
+        editor.update(cx, |editor, cx| editor.set_diagnostics(Some(messages), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            problems_shown(&editor, 0, cx),
+            [("nope".into(), Problem::Error)]
+        );
+        assert_eq!(
+            problems_shown(&editor, 1, cx),
+            [("x".into(), Problem::Warning)],
+            "the empty range at the line's end"
+        );
+
+        // Typing before the error moves it along.
+        move_cursor(&editor, 0, cx);
+        cx.simulate_input("// ");
+        cx.run_until_parked();
+        assert_eq!(
+            problems_shown(&editor, 0, cx),
+            [("nope".into(), Problem::Error)]
+        );
+        assert_eq!(
+            problems_shown(&editor, 1, cx),
+            [("x".into(), Problem::Warning)]
+        );
+
+        // Typing where a message points hides it until the next compile.
+        let edited = text(&editor, cx);
+        let warning = edited.len() - 2..edited.len() - 1;
+        let messages = diagnosed(&edited, &[(4..8, true), (warning, false)]);
+        editor.update(cx, |editor, cx| editor.set_diagnostics(Some(messages), cx));
+        move_cursor(&editor, 6, cx);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert_eq!(text(&editor, cx), "// #noxpe(1)\nok $x\n");
+        assert_eq!(problems_shown(&editor, 0, cx), []);
+        assert_eq!(
+            problems_shown(&editor, 1, cx),
+            [("x".into(), Problem::Warning)]
+        );
+    }
+
+    #[gpui::test]
+    fn a_rendered_block_with_an_error_is_marked(cx: &mut TestAppContext) {
+        const TEXT: &str = "= Title\n\nA paragraph.\n";
+        let (editor, cx) = typst_live(TEXT, cx);
+        let paragraph = TEXT.find('A').unwrap()..TEXT.len() - 1;
+        let mark = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| editor.widget_mark(&paragraph))
+        };
+        assert_eq!(mark(&editor, cx), None);
+        let messages = diagnosed(TEXT, &[(paragraph.start + 2..paragraph.start + 5, true)]);
+        editor.update(cx, |editor, cx| editor.set_diagnostics(Some(messages), cx));
+        cx.run_until_parked();
+        assert_eq!(mark(&editor, cx), Some(theme::ERROR_MARK));
     }
 
     #[gpui::test]

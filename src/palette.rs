@@ -134,6 +134,9 @@ pub struct Palette {
     selected: usize,
     /// First visible row.
     scroll: usize,
+    /// The view the open file is shown in; `None` if it has no views to
+    /// choose from, and then there are no view commands.
+    view: Option<ViewMode>,
 }
 
 impl EventEmitter<PaletteEvent> for Palette {}
@@ -145,7 +148,7 @@ impl Focusable for Palette {
 }
 
 impl Palette {
-    pub fn new(mode: Mode, root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(mode: Mode, root: PathBuf, view: Option<ViewMode>, cx: &mut Context<Self>) -> Self {
         let mut palette = Self {
             focus_handle: cx.focus_handle(),
             root,
@@ -157,6 +160,7 @@ impl Palette {
             items: Vec::new(),
             selected: 0,
             scroll: 0,
+            view,
         };
         palette.set_mode(mode, cx);
         palette
@@ -203,6 +207,7 @@ impl Palette {
                 let query = FuzzyQuery::new(&self.query);
                 let mut commands: Vec<(i64, Command)> = Command::ALL
                     .into_iter()
+                    .filter(|c| self.view.is_some() || !matches!(c, Command::View(_)))
                     .filter_map(|c| query.score(c.label()).map(|s| (s, c)))
                     .collect();
                 // Keep the declared order unless the query says otherwise.
@@ -290,6 +295,15 @@ impl Palette {
         }
     }
 
+    /// What is shown beside `command`: its shortcut, or that it is the
+    /// view already shown.
+    fn hint(&self, command: Command) -> Option<String> {
+        match command {
+            Command::View(mode) if Some(mode) == self.view => Some(ui_text::CURRENT_VIEW.into()),
+            _ => command.shortcut(),
+        }
+    }
+
     fn file(&self, index: usize) -> &str {
         self.files
             .as_ref()
@@ -366,15 +380,15 @@ impl Palette {
     }
 
     fn row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (label, detail, hint) = match &self.items[index] {
-            &Item::File(file) => {
+        let (label, detail, hint) = match self.items[index] {
+            Item::File(file) => {
                 let path = self.file(file);
                 match path.rsplit_once('/') {
                     Some((dir, name)) => (name.to_string(), Some(dir.to_string()), None),
                     None => (path.to_string(), None, None),
                 }
             }
-            Item::Command(command) => (command.label().to_string(), None, command.shortcut()),
+            Item::Command(command) => (command.label().to_string(), None, self.hint(command)),
         };
 
         div()
@@ -559,5 +573,53 @@ impl Render for Palette {
                     },
                 ))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    /// The commands the palette offers with the open file shown as `view`,
+    /// as `(label, hint)`.
+    fn commands(view: Option<ViewMode>, cx: &mut TestAppContext) -> Vec<(String, Option<String>)> {
+        let palette = cx.new(|cx| Palette::new(Mode::Commands, PathBuf::new(), view, cx));
+        palette.read_with(cx, |palette, _| {
+            palette
+                .items
+                .iter()
+                .map(|item| match item {
+                    &Item::Command(command) => (command.label().to_string(), palette.hint(command)),
+                    Item::File(_) => unreachable!("no files among the commands"),
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn view_commands_only_for_files_with_views(cx: &mut TestAppContext) {
+        let labels = |view, cx: &mut _| -> Vec<String> {
+            commands(view, cx)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect()
+        };
+        assert_eq!(
+            labels(None, cx),
+            [ui_text::CMD_CREATE, ui_text::CMD_DELETE, ui_text::CMD_SAVE]
+        );
+        assert_eq!(labels(Some(ViewMode::Source), cx).len(), Command::ALL.len());
+    }
+
+    #[gpui::test]
+    fn the_current_view_is_marked(cx: &mut TestAppContext) {
+        let current: Vec<String> = commands(Some(ViewMode::Split), cx)
+            .into_iter()
+            .filter(|(_, hint)| hint.as_deref() == Some(ui_text::CURRENT_VIEW))
+            .map(|(label, _)| label)
+            .collect();
+        assert_eq!(current, [ui_text::CMD_VIEW_SPLIT]);
     }
 }

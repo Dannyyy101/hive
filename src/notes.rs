@@ -62,7 +62,6 @@ pub struct Notes {
     /// files in the split view. It also draws the live editor's widgets.
     markdown: Entity<MarkdownPreview>,
     markdown_view: ViewMode,
-    /// Split until editing Typst live has proven itself.
     typst_view: ViewMode,
     /// File and editor revision a preview was last given, so it only
     /// updates on actual edits.
@@ -109,11 +108,19 @@ impl Notes {
                 this.sync_preview(cx);
                 cx.notify();
             }),
-            // Blocks compiled for the live editor are shown as they come.
+            // Blocks compiled for the live editor are shown as they come,
+            // and errors are underlined in the file they are about.
             cx.observe(&preview, |this, preview, cx| {
-                let blocks = preview.read(cx).blocks();
-                this.editor
-                    .update(cx, |editor, cx| editor.set_typst_blocks(blocks, cx));
+                let preview = preview.read(cx);
+                let blocks = preview.blocks();
+                let open = this.editor.read(cx).document().path.as_ref();
+                let diagnosed = preview
+                    .diagnosed()
+                    .filter(|diagnosed| open.is_some_and(|path| path.as_str() == diagnosed.path));
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_typst_blocks(blocks, cx);
+                    editor.set_diagnostics(diagnosed, cx);
+                });
             }),
             // Links in Markdown lead to other files, or create the note a
             // wiki link names.
@@ -135,7 +142,7 @@ impl Notes {
             preview,
             markdown,
             markdown_view: ViewMode::Live,
-            typst_view: ViewMode::Split,
+            typst_view: ViewMode::Live,
             previewed: None,
             files_stale: true,
             known_files: None,
@@ -711,7 +718,7 @@ mod tests {
         assert_eq!(state(&notes, cx), (Some(ViewMode::Split), false));
 
         notes.update(cx, |notes, cx| notes.open_file(&path("b.typ"), cx));
-        assert_eq!(state(&notes, cx), (Some(ViewMode::Split), false));
+        assert_eq!(state(&notes, cx), (Some(ViewMode::Live), true));
         notes.update(cx, |notes, cx| notes.set_view(ViewMode::Source, cx));
         notes.update(cx, |notes, cx| notes.open_file(&path("a.md"), cx));
         assert_eq!(

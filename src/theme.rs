@@ -20,6 +20,8 @@ pub const TEXT_MUTED: u32 = 0x8b90a3;
 pub const ACCENT: u32 = 0xf5b544;
 /// Errors.
 pub const ERROR: u32 = 0xf2706a;
+/// Over a rendered block with an error in its source.
+pub const ERROR_MARK: u32 = (ERROR << 8) | 0x30;
 /// Highlight behind selected text: the accent, translucent.
 pub const SELECTION: u32 = (ACCENT << 8) | 0x40;
 /// Behind every find match: the secondary text, translucent.

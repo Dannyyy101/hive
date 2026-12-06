@@ -175,8 +175,9 @@ impl Hive {
     }
 
     fn open_palette(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.notes.read(cx).root().to_path_buf();
-        let palette = cx.new(|cx| Palette::new(mode, root, cx));
+        let notes = self.notes.read(cx);
+        let (root, view) = (notes.root().to_path_buf(), notes.view(cx));
+        let palette = cx.new(|cx| Palette::new(mode, root, view, cx));
         let subscription = cx.subscribe_in(&palette, window, Self::on_palette_event);
         window.focus(&palette.focus_handle(cx));
         self.palette = Some((palette, subscription));

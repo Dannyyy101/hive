@@ -26,6 +26,8 @@ pub(super) struct EditorPrepaint {
     cursor: Option<PaintQuad>,
     /// The widgets on screen, prepainted where their lines are.
     widgets: Vec<AnyElement>,
+    /// Tints over widgets that hide something: a match, an error.
+    marks: Vec<PaintQuad>,
 }
 
 impl IntoElement for EditorElement {
@@ -181,6 +183,19 @@ impl Element for EditorElement {
             layout.range_quads(&selected_range, rgba(theme::SELECTION), &mut selection);
         }
 
+        let mut marks = Vec::new();
+        for source in &sources {
+            let line = &layout.lines[source.line];
+            let range = source.offset..source.offset + source.source.len();
+            if line.is_within(scroll_y, scroll_y + bounds.size.height)
+                && let Some(color) = self.editor.read(cx).widget_mark(&range)
+            {
+                let top_left = layout.content_to_window(point(px(0.), line.top));
+                let size = size(bounds.size.width, line.height());
+                marks.push(fill(Bounds::new(top_left, size), rgba(color)));
+            }
+        }
+
         // The widgets on screen after scrolling, where their lines are.
         let mut on_screen = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -226,6 +241,7 @@ impl Element for EditorElement {
             selection,
             cursor: cursor_quad,
             widgets: on_screen,
+            marks,
         }
     }
 
@@ -275,6 +291,9 @@ impl Element for EditorElement {
             }
             for widget in &mut prepaint.widgets {
                 widget.paint(window, cx);
+            }
+            for mark in prepaint.marks.drain(..) {
+                window.paint_quad(mark);
             }
 
             if focus_handle.is_focused(window)
