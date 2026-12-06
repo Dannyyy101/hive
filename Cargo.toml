@@ -19,6 +19,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
+# Ships as an app (GitHub Releases), not on crates.io.
+publish = false
 
 [dependencies]
 futures = "0.3.34"
