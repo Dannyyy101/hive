@@ -226,12 +226,24 @@ impl BlockMap {
     /// of several, the one closest to `at`.
     pub fn find(&self, source: &str, at: usize) -> Option<usize> {
         let source = source.trim();
-        self.by_source
-            .get(&hash(source))?
-            .iter()
-            .copied()
-            .filter(|&ix| self.text[self.blocks[ix].range.clone()] == *source)
-            .min_by_key(|&ix| self.blocks[ix].range.start.abs_diff(at))
+        let list = self.by_source.get(&hash(source))?;
+        self.nearest(list, at)
+            .find(|&ix| self.text[self.blocks[ix].range.clone()] == *source)
+    }
+
+    /// The blocks in `list`, which is sorted by start like
+    /// [`blocks`](Self::blocks), nearest to `at` first. Lazy: text repeated
+    /// many times doesn't make every lookup go through every copy.
+    fn nearest<'a>(&'a self, list: &'a [usize], at: usize) -> impl Iterator<Item = usize> + 'a {
+        let start = |ix: usize| self.blocks[ix].range.start;
+        let split = list.partition_point(|&ix| start(ix) < at);
+        let mut before = list[..split].iter().rev().copied().peekable();
+        let mut after = list[split..].iter().copied().peekable();
+        std::iter::from_fn(move || match (before.peek(), after.peek()) {
+            (Some(&b), Some(&a)) if at - start(b) <= start(a) - at => before.next(),
+            (_, Some(_)) => after.next(),
+            _ => before.next(),
+        })
     }
 
     /// The parts of `text` that have a slice, given its `nodes`: each runs
@@ -243,29 +255,23 @@ impl BlockMap {
         let mut ix = 0;
         while let Some(node) = nodes.get(ix) {
             let head = &text[node.range.clone()];
-            let mut candidates: Vec<usize> = self
-                .by_head
-                .get(&hash(head))
-                .into_iter()
-                .flatten()
-                .copied()
+            let list = self.by_head.get(&hash(head)).map_or(&[][..], Vec::as_slice);
+            let found = self
+                .nearest(list, node.range.start)
                 .filter(|&block| self.text[self.blocks[block].head.clone()] == *head)
-                .collect();
-            candidates
-                .sort_by_key(|&block| self.blocks[block].range.start.abs_diff(node.range.start));
-            let found = candidates.into_iter().find_map(|block| {
-                let source = &self.text[self.blocks[block].range.clone()];
-                let end = node.range.start + source.len();
-                if text.get(node.range.start..end) != Some(source) {
-                    return None;
-                }
-                // The node it ends with.
-                nodes[ix..]
-                    .iter()
-                    .take_while(|node| node.range.end <= end)
-                    .position(|node| node.range.end == end)
-                    .map(|last| (end, ix + last))
-            });
+                .find_map(|block| {
+                    let source = &self.text[self.blocks[block].range.clone()];
+                    let end = node.range.start + source.len();
+                    if text.get(node.range.start..end) != Some(source) {
+                        return None;
+                    }
+                    // The node it ends with.
+                    nodes[ix..]
+                        .iter()
+                        .take_while(|node| node.range.end <= end)
+                        .position(|node| node.range.end == end)
+                        .map(|last| (end, ix + last))
+                });
             match found {
                 Some((end, last)) => {
                     matches.push(node.range.start..end);
@@ -715,6 +721,20 @@ mod tests {
             .map(|range| &edited[range])
             .collect();
         assert_eq!(matches, ["Same", "Same"]);
+    }
+
+    #[test]
+    fn copies_are_tried_nearest_first() {
+        // Blocks at 0, 3, 6 and 9.
+        let map = block_map("A\n\nA\n\nA\n\nA\n", 300.);
+        let list = &map.by_source[&hash("A")];
+        let starts: Vec<usize> = map
+            .nearest(list, 5)
+            .map(|ix| map.blocks[ix].range.start)
+            .collect();
+        assert_eq!(starts, [6, 3, 9, 0]);
+        let starts: Vec<usize> = map.nearest(list, 20).collect();
+        assert_eq!(starts, [3, 2, 1, 0]);
     }
 
     #[test]
