@@ -2,13 +2,14 @@
 """Draws the Hive logo: an uneven fragment of honeycomb whose cells hold
 different amounts of honey.
 
-Writes three SVGs, each tuned for a size range, and packs them into the
-Windows icon:
+Writes three SVGs, each tuned for a size range, and renders the app
+icons from them:
 
     hive.svg        64 px and up (the master)
     hive-small.svg  32-48 px: fewer, bolder cells
     hive-tiny.svg   16-24 px: no outlines or honey levels, empty cells dimmed
-    hive.ico        all of the above, rendered with rsvg-convert
+    hive.ico        all of the above, for Windows (rendered with rsvg-convert)
+    hive.png        hive.svg at 512 px, the Dock icon on macOS
 
 Run from anywhere: python3 assets/logo/generate.py
 """
@@ -137,7 +138,7 @@ def main():
         (HERE / name).write_text(text)
 
     if shutil.which("rsvg-convert") is None:
-        sys.exit("rsvg-convert not found (brew install librsvg); SVGs written, hive.ico not")
+        sys.exit("rsvg-convert not found (brew install librsvg); SVGs written, icons not")
     sources = {16: "hive-tiny.svg", 20: "hive-tiny.svg", 24: "hive-tiny.svg",
                32: "hive-small.svg", 40: "hive-small.svg", 48: "hive-small.svg",
                64: "hive.svg", 128: "hive.svg", 256: "hive.svg"}  # fmt: skip
@@ -149,6 +150,10 @@ def main():
         for size, src in sources.items()
     ]  # fmt: skip
     ico(entries, HERE / "hive.ico")
+    subprocess.run(
+        ["rsvg-convert", "-w", "512", "-h", "512", "-o", str(HERE / "hive.png"), str(HERE / "hive.svg")],
+        check=True,
+    )  # fmt: skip
 
 
 if __name__ == "__main__":

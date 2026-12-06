@@ -60,7 +60,8 @@ incremental.
 | `src/assets.rs` | Bundled files for GPUI (icons from `assets/icons/`) |
 | `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
-| `assets/logo/`  | App icon: SVGs, `hive.ico` and `generate.py`, which draws both (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
+| `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
+| `src/dock_icon.rs` | Sets the Dock icon on macOS at startup              |
 | `build.rs`      | Embeds the icon into the Windows executable        |
 
 GPUI notes: UI is a tree of `div()` elements styled with a Tailwind-like API.
