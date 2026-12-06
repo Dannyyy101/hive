@@ -61,6 +61,8 @@ pub const CMD_SAVE: &str = "File: Save";
 pub const CMD_VIEW_SOURCE: &str = "View: Source";
 pub const CMD_VIEW_LIVE: &str = "View: Live";
 pub const CMD_VIEW_SPLIT: &str = "View: Split";
+/// Beside the view command of the view already shown.
+pub const CURRENT_VIEW: &str = "current";
 
 pub const FIND_FILE: &str = "Find a file …";
 pub const FIND_COMMAND: &str = "Find a command …";
