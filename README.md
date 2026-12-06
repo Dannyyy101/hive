@@ -18,8 +18,8 @@ signed yet, so the system warns the first time you open them:
 - **Linux:** needs the runtime libraries listed under Requirements (Wayland
   or X11, xkbcommon, fontconfig, a Vulkan driver).
 
-For now, start Hive with the folder to work in (#49):
-`open Hive.app --args ~/Notes`, `hive.exe C:\Notes` or `./hive ~/Notes`.
+On the first start Hive asks for the folder with your notes and opens it
+again from then on.
 
 How releases are made: [docs/releasing.md](docs/releasing.md).
 
@@ -47,8 +47,10 @@ CI builds and tests on all three (`.github/workflows/ci.yml`).
 cargo run
 ```
 
-Hive works on a folder: the first argument, or the directory it was started
-from (`cargo run -- path/to/folder`).
+Hive works on a folder: the first argument (`cargo run -- path/to/folder`),
+otherwise, in a terminal, the directory it was started from. Opened from
+Finder, the Dock or Explorer without one, it reopens the folder last chosen
+on its welcome screen, or shows that screen.
 
 | Shortcut           | Action                                              |
 | ------------------ | --------------------------------------------------- |
@@ -102,7 +104,8 @@ incremental.
 | `src/search.rs` | Plain and regex search, replacements, match navigation |
 | `src/honeycomb.rs` | Axial hex grid of equal tiles: fixed gap, fading decoration, scaling, hit testing |
 | `src/palette.rs` | Command palette (file finder, commands)          |
-| `src/workspace.rs` | File listing, fuzzy matching, path checks       |
+| `src/workspace.rs` | Which folder to open (argument, terminal, remembered), file listing, fuzzy matching |
+| `src/welcome.rs` | First screen without a folder: asks for one, then becomes the Hive window |
 | `src/text.rs`   | UTF-8 ↔ UTF-16 offset conversion                   |
 | `src/theme.rs`  | Color palette                                      |
 | `src/assets.rs` | Bundled files for GPUI (icons from `assets/icons/`) |

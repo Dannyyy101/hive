@@ -17,6 +17,21 @@ const ALT: &str = if cfg!(target_os = "macos") {
     "Alt+"
 };
 
+// --- Start ---------------------------------------------------------------------
+
+pub const WELCOME_TITLE: &str = "Welcome to Hive";
+pub const WELCOME_HINT: &str =
+    "Choose the folder for your notes. Hive opens it again the next time you start it.";
+pub const CHOOSE_FOLDER: &str = "Choose Folder…";
+/// Confirm button of the system's folder dialog.
+pub const OPEN_FOLDER: &str = "Open";
+
+pub fn folder_dialog_failed(error: impl Display) -> String {
+    format!(
+        "The folder dialog didn't open ({error}). Start Hive with a folder instead: hive ~/Notes"
+    )
+}
+
 // --- Comb and modules ----------------------------------------------------------
 
 pub const BACK_TO_COMB: &str = "← Comb";

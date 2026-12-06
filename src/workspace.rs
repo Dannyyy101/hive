@@ -2,7 +2,9 @@
 //! matching against them.
 
 use std::{
+    ffi::OsString,
     fs,
+    io::IsTerminal,
     path::{Path, PathBuf},
 };
 
@@ -19,17 +21,74 @@ pub fn is_ignored(name: &str) -> bool {
     name.starts_with('.') || SKIPPED_DIRS.contains(&name)
 }
 
-/// The workspace root: the first command line argument, otherwise the
-/// directory Hive was started from.
-pub fn root_from_args() -> PathBuf {
-    let root = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
+/// The workspace root from the command line: the first argument, otherwise
+/// the directory Hive was started from, but only in a terminal.
+///
+/// `None` when Hive was opened from Finder, the Dock, Explorer or a desktop
+/// launcher without a folder. Their working directory (`/`, the folder of
+/// `hive.exe`, `$HOME`) says nothing about where the user's notes are, and
+/// listing and watching it can mean the whole disk; Hive asks instead.
+pub fn root_from_args() -> Option<PathBuf> {
+    root_from(
+        std::env::args_os().nth(1),
+        std::io::stdin().is_terminal(),
+        || std::env::current_dir().ok(),
+    )
+}
+
+fn root_from(
+    arg: Option<OsString>,
+    in_terminal: bool,
+    current_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let root = match arg {
+        Some(arg) => PathBuf::from(arg),
+        None if in_terminal => current_dir()?,
+        None => return None,
+    };
     // Not `canonicalize`: on Windows that yields `\\?\C:\...` paths, which
     // look odd when shown to the user.
-    std::path::absolute(&root).unwrap_or(root)
+    Some(std::path::absolute(&root).unwrap_or(root))
+}
+
+/// The folder last chosen on the welcome screen (see [`remember_root`]), if
+/// it still exists.
+pub fn remembered_root() -> Option<PathBuf> {
+    read_remembered(&remembered_root_file()?)
+}
+
+/// Remembers the folder chosen on the welcome screen for the next start
+/// without a folder. Folders passed as an argument aren't remembered, so a
+/// one-off `hive ~/elsewhere` doesn't change what the Dock opens. Failing to
+/// store it only means asking again next time, so errors are ignored.
+pub fn remember_root(root: &Path) {
+    if let Some(file) = remembered_root_file() {
+        let _ = write_remembered(&file, root);
+    }
+}
+
+/// `last-workspace` in the per-user app state folder: `~/.local/state/hive`
+/// on Linux, `~/Library/Application Support/hive` on macOS,
+/// `%LOCALAPPDATA%\hive` on Windows.
+fn remembered_root_file() -> Option<PathBuf> {
+    let base = dirs::state_dir().or_else(dirs::data_local_dir)?;
+    Some(base.join("hive").join("last-workspace"))
+}
+
+fn read_remembered(file: &Path) -> Option<PathBuf> {
+    let root = PathBuf::from(fs::read_to_string(file).ok()?.trim_end_matches('\n'));
+    (root.is_absolute() && root.is_dir()).then_some(root)
+}
+
+/// Paths that aren't valid UTF-8 aren't remembered.
+fn write_remembered(file: &Path, root: &Path) -> std::io::Result<()> {
+    let Some(text) = root.to_str() else {
+        return Ok(());
+    };
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(file, format!("{text}\n"))
 }
 
 /// All files under `root` as `/`-separated relative paths, sorted.
@@ -156,6 +215,56 @@ pub fn fuzzy_filter(candidates: &[String], query: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_is_the_root_wherever_hive_starts() {
+        let dir = std::env::temp_dir();
+        for in_terminal in [true, false] {
+            let root = root_from(Some(dir.clone().into()), in_terminal, || {
+                panic!("the working directory isn't needed")
+            });
+            assert_eq!(root, Some(dir.clone()));
+        }
+    }
+
+    #[test]
+    fn working_directory_only_from_a_terminal() {
+        let cwd = std::env::temp_dir();
+        assert_eq!(root_from(None, true, || Some(cwd.clone())), Some(cwd));
+        // Finder starts apps in `/`: that must not become the workspace.
+        assert_eq!(root_from(None, false, || Some(PathBuf::from("/"))), None);
+    }
+
+    #[test]
+    fn remembered_root_round_trips() {
+        let state = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        // The state folder doesn't exist yet on a first start.
+        let file = state.path().join("hive").join("last-workspace");
+
+        assert_eq!(read_remembered(&file), None);
+        write_remembered(&file, workspace.path()).unwrap();
+        assert_eq!(read_remembered(&file), Some(workspace.path().to_path_buf()));
+    }
+
+    #[test]
+    fn remembered_root_that_is_gone_is_forgotten() {
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("last-workspace");
+        let workspace = tempfile::tempdir().unwrap();
+        let gone = workspace.path().to_path_buf();
+        write_remembered(&file, &gone).unwrap();
+        drop(workspace);
+
+        assert_eq!(read_remembered(&file), None);
+    }
+
+    #[test]
+    fn relative_argument_becomes_absolute() {
+        let root = root_from(Some("notes".into()), false, || None).unwrap();
+        assert!(root.is_absolute());
+        assert!(root.ends_with("notes"));
+    }
 
     #[test]
     fn fuzzy_requires_order() {

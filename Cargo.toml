@@ -24,6 +24,9 @@ publish = false
 
 [dependencies]
 futures = "0.3.34"
+# Where the last workspace is remembered (src/workspace.rs). Already in
+# the tree through typst-kit.
+dirs = "6"
 gpui.workspace = true
 markdown-gpui = { path = "crates/markdown-gpui" }
 notify = "9.0.0"
