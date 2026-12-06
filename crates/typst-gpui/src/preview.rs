@@ -1,17 +1,20 @@
 //! The GPUI side: a view that sends text to the compile thread and shows
 //! the document (and any errors) that comes back. Pages are painted natively
 //! by [`DocumentElement`] via [`render::paint_frame`].
+//!
+//! For the live editor the document is compiled inline instead and cut
+//! into blocks (see [`BlockMap`]); [`Preview::render_slice`] draws one.
 
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
-    DispatchPhase, Element, ElementId, Entity, FocusHandle, Focusable, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
-    ScrollWheelEvent, Style, Styled, Task, Window, actions, div, fill, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    AnyElement, App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, ContentMask, Context,
+    Corners, CursorStyle, DispatchPhase, Element, ElementId, Entity, FocusHandle, Focusable,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyBinding,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Render, ScrollWheelEvent, Style, Styled, Task, Window, actions, div, fill, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 use typst::{
     layout::{Frame, FrameItem},
@@ -25,6 +28,8 @@ use crate::{
     render::{self, Affine, Painter, RenderCaches},
     selection::{LinkTarget, TextIndex},
     service::{CompileService, Event, Update},
+    slices::BlockMap,
+    world::Inline,
 };
 
 actions!(typst_preview, [Copy, SelectAll]);
@@ -43,6 +48,18 @@ pub fn bind_keys(cx: &mut App) {
 
 /// Messages listed above the pages; the rest are summarized.
 const MAX_DIAGNOSTICS: usize = 5;
+
+/// The column a document is first compiled inline for, in pt, before a
+/// slice of it was shown and the column's width is known.
+const DEFAULT_COLUMN: f64 = 600.;
+
+/// Typst's default text size, shown as large as the editor's text when
+/// compiled inline.
+const INLINE_TEXT_SIZE: f32 = 11.;
+
+/// How long the column has to keep its width before the document is
+/// compiled for it again.
+const RESIZE_DELAY: Duration = Duration::from_millis(200);
 
 /// Space around the pages and between them.
 const PADDING: Pixels = px(16.);
@@ -103,6 +120,16 @@ pub struct Preview {
     status: Status,
     /// Last path and text sent, for recompiling when files on disk change.
     source: Option<(String, String)>,
+    /// Compiling for the live editor: blocks instead of pages.
+    inline: bool,
+    /// The width of the live editor's column in pt, at the zoom where
+    /// Typst's text is as large as the editor's; `None` until a slice was
+    /// shown.
+    column: Option<f64>,
+    /// Waits for the column to keep its width.
+    resize: Option<Task<()>>,
+    /// The last document compiled inline, cut into blocks.
+    blocks: Option<Arc<BlockMap>>,
     /// Where each previously shown file was scrolled to.
     scroll_positions: HashMap<String, Pixels>,
     /// First generation sent for the current file; older results belong to
@@ -144,6 +171,10 @@ impl Preview {
             diagnostics: Vec::new(),
             status: Status::Idle,
             source: None,
+            inline: false,
+            column: None,
+            resize: None,
+            blocks: None,
             scroll_positions: HashMap::new(),
             current_from: 0,
             sent: 0,
@@ -162,17 +193,115 @@ impl Preview {
                     .insert(previous.to_string(), self.scroll_y);
             }
             self.scroll_y = self.scroll_positions.get(path).copied().unwrap_or_default();
-            self.document = None;
-            self.text = Rc::default();
-            self.selection = None;
-            self.selecting = false;
-            self.pressed_link = None;
-            self.jump_to = None;
-            self.diagnostics.clear();
-            self.current_from = self.sent + 1;
+            self.forget_document();
         }
         self.source = Some((path.to_string(), text.to_string()));
         self.send(cx);
+    }
+
+    /// Drops everything shown of the current document, and the results
+    /// still on their way.
+    fn forget_document(&mut self) {
+        self.document = None;
+        self.blocks = None;
+        self.text = Rc::default();
+        self.selection = None;
+        self.selecting = false;
+        self.pressed_link = None;
+        self.jump_to = None;
+        self.diagnostics.clear();
+        self.current_from = self.sent + 1;
+    }
+
+    /// Compiles for the live editor from now on (see
+    /// [`Preview::render_slice`]) instead of showing pages, or back.
+    pub fn set_inline(&mut self, inline: bool, cx: &mut Context<Self>) {
+        if self.inline == inline {
+            return;
+        }
+        self.inline = inline;
+        self.forget_document();
+        if self.source.is_some() {
+            self.send(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// The last document compiled inline, cut into blocks; `None` while
+    /// not compiling inline or before the first compile succeeded.
+    pub fn blocks(&self) -> Option<Arc<BlockMap>> {
+        self.blocks.clone()
+    }
+
+    /// Shows `blocks` as if they were compiled inline.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn show_blocks(&mut self, blocks: Arc<BlockMap>, cx: &mut Context<Self>) {
+        self.inline = true;
+        self.blocks = Some(blocks);
+        cx.notify();
+    }
+
+    /// The slice of the block with the source `source` (ignoring the space
+    /// around it), starting at `offset` in the text, from the last document
+    /// compiled inline: drawn as wide as it is laid out. `None` if no block
+    /// has that source, e.g. because it changed since.
+    pub fn render_slice(
+        &self,
+        source: &str,
+        offset: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let blocks = self.blocks.clone()?;
+        let block = blocks.find(source, offset)?;
+        Some(
+            SliceElement {
+                preview: cx.entity(),
+                blocks,
+                block,
+                caches: self.caches.clone(),
+            }
+            .into_any_element(),
+        )
+    }
+
+    /// Where in `source` the character is that the slice drawn for it (see
+    /// [`Preview::render_slice`]) shows at `position`, relative to the
+    /// slice's top left, the slice being `width` wide: before or after the
+    /// character closest to it, whichever side is nearer.
+    pub fn slice_offset(
+        &self,
+        source: &str,
+        offset: usize,
+        position: gpui::Point<Pixels>,
+        width: Pixels,
+    ) -> Option<usize> {
+        let blocks = self.blocks.as_ref()?;
+        let block = blocks.find(source, offset)?;
+        let position = (f32::from(position.x), f32::from(position.y));
+        let at = blocks.offset_at(block, position, f32::from(width))?;
+        // The block's source follows the space `source` starts with.
+        let space = source.len() - source.trim_start().len();
+        Some(space + at - blocks.range(block).start)
+    }
+
+    /// The live editor's column is `width` pt wide (at the zoom where
+    /// Typst's text is as large as the editor's): once it keeps that width,
+    /// the document is compiled for it.
+    fn set_column(&mut self, width: f64, cx: &mut Context<Self>) {
+        let first = self.column.is_none();
+        let current = self.column.unwrap_or(DEFAULT_COLUMN);
+        self.column = Some(width);
+        if !self.inline || (current - width).abs() < 1. {
+            return;
+        }
+        // Slices are scaled to the column meanwhile.
+        self.resize = Some(cx.spawn(async move |this, cx| {
+            if !first {
+                cx.background_executor().timer(RESIZE_DELAY).await;
+            }
+            this.update(cx, |this, cx| this.send(cx)).ok();
+        }));
     }
 
     /// Compiles the current source again, e.g. because an imported file or
@@ -193,6 +322,10 @@ impl Preview {
             generation: self.sent,
             path: path.clone(),
             text: text.clone(),
+            inline: self.inline.then(|| Inline {
+                width: self.column.unwrap_or(DEFAULT_COLUMN),
+                foreground: self.colors.text,
+            }),
         });
         self.status = Status::Compiling;
         cx.notify();
@@ -212,12 +345,19 @@ impl Preview {
             } => {
                 self.received = generation;
                 if let Some(compiled) = outcome.compiled {
-                    // Carets refer to the old glyphs; start over. The
-                    // scroll position stays while typing.
-                    self.text = Rc::new(compiled.text);
-                    self.selection = None;
-                    self.selecting = false;
-                    self.document = Some(compiled.document);
+                    if let Some(blocks) = compiled.blocks {
+                        self.blocks = Some(blocks);
+                        // Rasters of slices not shown since the last
+                        // compile are dropped.
+                        self.caches.borrow_mut().rasters.evict_unused(cx);
+                    } else {
+                        // Carets refer to the old glyphs; start over. The
+                        // scroll position stays while typing.
+                        self.text = Rc::new(compiled.text);
+                        self.selection = None;
+                        self.selecting = false;
+                        self.document = Some(compiled.document);
+                    }
                 }
                 let failed = outcome
                     .diagnostics
@@ -791,6 +931,114 @@ impl DocumentElement {
                 .and_then(|(page, p)| text.link_at(page, p).cloned());
             preview.update(cx, |preview, cx| preview.release(link.as_ref(), cx));
         });
+    }
+}
+
+/// One block's slice of a document compiled inline: its strip of the page,
+/// scaled to the width it is laid out at.
+struct SliceElement {
+    preview: Entity<Preview>,
+    blocks: Arc<BlockMap>,
+    block: usize,
+    caches: Rc<RefCell<RenderCaches>>,
+}
+
+impl IntoElement for SliceElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SliceElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        let (blocks, block) = (self.blocks.clone(), self.block);
+        let layout = window.request_measured_layout(style, move |known, available, _, _| {
+            let width = known.width.unwrap_or(match available.width {
+                AvailableSpace::Definite(width) => width,
+                _ => px(0.),
+            });
+            size(width, px(blocks.height(block, f32::from(width))))
+        });
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        // The column in pt, where Typst's text is as large as the text
+        // around the slice.
+        let text_size = window.text_style().font_size.to_pixels(window.rem_size());
+        let column = f32::from(bounds.size.width) * INLINE_TEXT_SIZE / f32::from(text_size);
+        self.preview
+            .update(cx, |preview, cx| preview.set_column(column.into(), cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let width = f32::from(bounds.size.width);
+        let mut caches = self.caches.borrow_mut();
+        let mut top = bounds.top();
+        for piece in self.blocks.pieces(self.block) {
+            let page = &self.blocks.document().pages()[piece.page];
+            let scale = self.blocks.scale(piece.page, width);
+            let height = px((piece.bottom - piece.top) * scale);
+            let strip = Bounds::new(point(bounds.left(), top), size(bounds.size.width, height));
+            top = strip.bottom();
+            window.with_content_mask(Some(ContentMask { bounds: strip }), |window| {
+                // Compiled inline, pages are transparent unless the
+                // document fills them.
+                if let Some(Paint::Solid(color)) = page.fill_or_transparent() {
+                    window.paint_quad(fill(strip, render::text::to_hsla(&color)));
+                }
+                let mut painter = Painter {
+                    window,
+                    cx: &mut *cx,
+                    caches: &mut caches,
+                };
+                let origin = point(strip.left(), strip.top() - px(piece.top * scale));
+                render::paint_items(
+                    &page.frame,
+                    &piece.items,
+                    Affine::new(origin, scale),
+                    &mut painter,
+                );
+            });
+        }
     }
 }
 

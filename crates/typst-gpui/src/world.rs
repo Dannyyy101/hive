@@ -6,10 +6,13 @@ use std::{path::PathBuf, sync::Arc};
 use typst::{
     Library, LibraryExt as _, World,
     diag::FileResult,
-    foundations::{Bytes, Datetime, Duration},
+    foundations::{Bytes, Datetime, Duration, Smart},
+    layout::{Abs, Celled, Margin, PageElem, Rel, Sides},
+    model::TableElem,
     syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot},
-    text::{Font, FontBook},
+    text::{Font, FontBook, TextElem},
     utils::LazyHash,
+    visualize::{Color, LineElem, Paint, Stroke},
 };
 use typst_kit::{
     datetime::Time,
@@ -33,8 +36,51 @@ pub fn load_fonts() -> FontStore {
     store
 }
 
+/// How the live editor compiles a document: one page as wide as the
+/// editor's column and as long as the document, without margins, in the
+/// editor's text color. The document's own `#set page(...)` and
+/// `#set text(...)` win: these are only the defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Inline {
+    /// Page width in pt.
+    pub width: f64,
+    /// Text and line color, `0xRRGGBB`.
+    pub foreground: u32,
+}
+
+/// The standard library, with the defaults for `inline` if given.
+fn library(inline: Option<Inline>) -> Library {
+    let mut library = Library::builder().build();
+    if let Some(inline) = inline {
+        let [_, r, g, b] = inline.foreground.to_be_bytes();
+        let foreground = Paint::Solid(Color::from_u8(r, g, b, 255));
+        let styles = &mut library.styles;
+        styles.set(PageElem::width, Smart::Custom(Abs::pt(inline.width).into()));
+        styles.set(PageElem::height, Smart::Auto);
+        styles.set(
+            PageElem::margin,
+            Smart::Custom(Margin::splat(Some(Smart::Custom(Rel::zero())))),
+        );
+        styles.set(PageElem::fill, Smart::Custom(None));
+        styles.set(TextElem::fill, foreground.clone());
+        // Lines and table rules are black by default, which the dark
+        // editor would swallow.
+        let stroke = Stroke {
+            paint: Smart::Custom(foreground),
+            ..Stroke::default()
+        };
+        styles.set(LineElem::stroke, stroke.clone());
+        styles.set(
+            TableElem::stroke,
+            Celled::Value(Sides::splat(Some(Some(std::sync::Arc::new(stroke))))),
+        );
+    }
+    library
+}
+
 pub struct PreviewWorld {
     library: LazyHash<Library>,
+    inline: Option<Inline>,
     fonts: Arc<FontStore>,
     files: FileStore<Files>,
     now: Time,
@@ -79,7 +125,8 @@ impl PreviewWorld {
         };
 
         Self {
-            library: LazyHash::new(Library::builder().build()),
+            library: LazyHash::new(library(None)),
+            inline: None,
             fonts,
             files: FileStore::new(files),
             now: Time::system(),
@@ -101,6 +148,20 @@ impl PreviewWorld {
         self.files.reset();
         self.now.reset();
         Ok(())
+    }
+
+    pub fn inline(&self) -> Option<Inline> {
+        self.inline
+    }
+
+    /// Compiles documents `inline` from now on, or as they are if `None`.
+    pub fn set_inline(&mut self, inline: Option<Inline>) {
+        if self.inline != inline {
+            self.inline = inline;
+            // Invalidates every cached result: changes rarely (the column
+            // was resized, the view switched).
+            self.library = LazyHash::new(library(inline));
+        }
     }
 }
 

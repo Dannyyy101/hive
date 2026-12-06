@@ -7,6 +7,10 @@ license = "MIT"
 description = "Compiles Typst documents in the background and shows them in GPUI."
 publish = false
 
+[features]
+# Helpers for the tests of the app: compiling without the system fonts.
+test-support = []
+
 [dependencies]
 gpui.workspace = true
 typst = "0.15.1"

@@ -12,15 +12,15 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Render, SharedString,
-    Subscription, Task, Window, div, prelude::*, rgb,
+    AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Pixels, Point, Render,
+    SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, rgb,
 };
 
 use markdown_gpui::{Preview as MarkdownPreview, PreviewEvent};
 use typst_gpui::Preview;
 
 use crate::{
-    editor::{Editor, EditorEvent, Link, LinkKind, RenderWidget},
+    editor::{Editor, EditorEvent, Language, Link, LinkKind, Widget, WidgetRenderer},
     module::{self, BackToComb, Detail, Icon, Module},
     project::{DiskChange, Document, FileError, Project, RelPath, SaveMode},
     theme, ui_text,
@@ -44,7 +44,6 @@ pub enum ViewMode {
     /// The plain text.
     Source,
     /// Rendered in the editor; what the cursor is in shows its source.
-    /// Markdown only for now: Typst files show their source.
     Live,
     /// The plain text beside a preview.
     Split,
@@ -56,13 +55,14 @@ pub struct Notes {
     /// Kept alive while on the comb, so the text survives navigating away.
     editor: Entity<Editor>,
     /// Compiled view of the open file, shown beside the editor for `.typ`
-    /// files in the split view.
+    /// files in the split view. In the live view it compiles for the
+    /// editor instead, which shows the blocks.
     preview: Entity<Preview>,
     /// Rendered view of the open file, shown beside the editor for `.md`
     /// files in the split view. It also draws the live editor's widgets.
     markdown: Entity<MarkdownPreview>,
     markdown_view: ViewMode,
-    /// Split until Typst can be edited live.
+    /// Split until editing Typst live has proven itself.
     typst_view: ViewMode,
     /// File and editor revision a preview was last given, so it only
     /// updates on actual edits.
@@ -92,17 +92,11 @@ impl Notes {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
         let markdown = cx.new(|_| MarkdownPreview::new(root.clone(), theme::markdown_colors()));
-        // Widgets are drawn like the preview draws their blocks, with links
-        // and images resolved the same way.
-        let render_widget: RenderWidget = {
-            let markdown = markdown.downgrade();
-            Rc::new(move |source, window, cx| {
-                markdown
-                    .update(cx, |preview, cx| preview.render_block(source, window, cx))
-                    .unwrap_or_else(|_| div().into_any_element())
-            })
-        };
-        let editor = cx.new(|cx| Editor::new(render_widget, window, cx));
+        let widgets = Rc::new(Widgets {
+            markdown: markdown.downgrade(),
+            typst: preview.downgrade(),
+        });
+        let editor = cx.new(|cx| Editor::new(widgets, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Close => window.dispatch_action(Box::new(BackToComb), cx),
@@ -114,6 +108,12 @@ impl Notes {
                 this.sync_view(cx);
                 this.sync_preview(cx);
                 cx.notify();
+            }),
+            // Blocks compiled for the live editor are shown as they come.
+            cx.observe(&preview, |this, preview, cx| {
+                let blocks = preview.read(cx).blocks();
+                this.editor
+                    .update(cx, |editor, cx| editor.set_typst_blocks(blocks, cx));
             }),
             // Links in Markdown lead to other files, or create the note a
             // wiki link names.
@@ -188,11 +188,24 @@ impl Notes {
         cx.notify();
     }
 
-    /// The editor shows the text rendered only in the live view.
+    /// The editor shows the text rendered only in the live view, where
+    /// Typst is compiled for the editor instead of the preview.
     fn sync_view(&mut self, cx: &mut Context<Self>) {
         let live = self.view(cx) == Some(ViewMode::Live);
         self.editor
             .update(cx, |editor, cx| editor.set_live(live, cx));
+        let typst = self
+            .editor
+            .read(cx)
+            .document()
+            .path
+            .as_ref()
+            .is_some_and(RelPath::is_typst);
+        // The preview keeps the last Typst file while others are open.
+        if typst {
+            self.preview
+                .update(cx, |preview, cx| preview.set_inline(live, cx));
+        }
     }
 
     /// Hands the editor's text to the matching preview if it's a Typst or
@@ -537,6 +550,61 @@ impl Module for Entity<Notes> {
 
     fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.read(cx).editor.focus_handle(cx));
+    }
+}
+
+/// Draws the editor's widgets like the previews draw their blocks: links
+/// and images are resolved the same way.
+struct Widgets {
+    markdown: WeakEntity<MarkdownPreview>,
+    typst: WeakEntity<Preview>,
+}
+
+impl WidgetRenderer for Widgets {
+    fn render(&self, widget: Widget, window: &mut Window, cx: &mut App) -> AnyElement {
+        let element = match widget.language {
+            Language::Markdown => self
+                .markdown
+                .update(cx, |preview, cx| {
+                    preview.render_block(widget.source, window, cx)
+                })
+                .ok(),
+            Language::Typst => self
+                .typst
+                .update(cx, |preview, cx| {
+                    preview.render_slice(widget.source, widget.offset, cx)
+                })
+                .ok()
+                .flatten(),
+        };
+        // A Typst block's source is the one of a slice when it becomes a
+        // widget; without one, it shows as text.
+        element.unwrap_or_else(|| {
+            div()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(widget.source.to_string())
+                .into_any_element()
+        })
+    }
+
+    fn offset_at(
+        &self,
+        widget: Widget,
+        position: Point<Pixels>,
+        width: Pixels,
+        cx: &mut App,
+    ) -> Option<usize> {
+        match widget.language {
+            // A click on a table or an image opens it at its start.
+            Language::Markdown => None,
+            Language::Typst => self
+                .typst
+                .read_with(cx, |preview, _| {
+                    preview.slice_offset(widget.source, widget.offset, position, width)
+                })
+                .ok()
+                .flatten(),
+        }
     }
 }
 

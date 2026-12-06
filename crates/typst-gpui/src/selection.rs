@@ -38,12 +38,12 @@ impl Rect {
         }
     }
 
-    fn mid_x(self) -> f32 {
+    pub fn mid_x(self) -> f32 {
         (self.x0 + self.x1) / 2.
     }
 
     /// Distance from `p` to the rect along each axis (0 inside).
-    fn distance(self, (x, y): (f32, f32)) -> (f32, f32) {
+    pub fn distance(self, (x, y): (f32, f32)) -> (f32, f32) {
         let dx = (self.x0 - x).max(x - self.x1).max(0.);
         let dy = (self.y0 - y).max(y - self.y1).max(0.);
         (dx, dy)
@@ -274,7 +274,7 @@ impl Collector<'_> {
 }
 
 /// Axis-aligned box around transformed corners (in pt, see [`TextIndex::new`]).
-fn bounding_rect(corners: [gpui::Point<gpui::Pixels>; 4]) -> Rect {
+pub(crate) fn bounding_rect(corners: [gpui::Point<gpui::Pixels>; 4]) -> Rect {
     let xs = corners.map(|p| f32::from(p.x));
     let ys = corners.map(|p| f32::from(p.y));
     Rect {
@@ -287,25 +287,8 @@ fn bounding_rect(corners: [gpui::Point<gpui::Pixels>; 4]) -> Rect {
 
 fn collect_text(item: &TextItem, ts: Affine, page: usize, out: &mut Vec<Glyph>) {
     let size = item.size.to_pt() as f32;
-    let metrics = item.font.metrics();
-    let ascent = metrics.ascender.get() as f32 * size;
-    let descent = -(metrics.descender.get() as f32) * size;
-
-    let mut x = 0.;
     let mut previous_range = None;
-    for glyph in &item.glyphs {
-        let advance = glyph.x_advance.get() as f32 * size;
-        let left = x + glyph.x_offset.get() as f32 * size;
-        // Zero-width glyphs (marks) still get a sliver to be hit.
-        let right = left + advance.max(size * 0.05);
-
-        let rect = bounding_rect([
-            ts.apply_pt(left, -ascent),
-            ts.apply_pt(right, -ascent),
-            ts.apply_pt(left, descent),
-            ts.apply_pt(right, descent),
-        ]);
-
+    for (glyph, rect) in glyph_boxes(item, ts) {
         let range = glyph.range();
         let text = if previous_range.as_ref() == Some(&range) {
             String::new()
@@ -321,8 +304,36 @@ fn collect_text(item: &TextItem, ts: Affine, page: usize, out: &mut Vec<Glyph>) 
             size: size * ts.a.hypot(ts.b),
             text,
         });
-        x += advance;
     }
+}
+
+/// Each glyph of `item` under `ts` with its box, from the font's ascender
+/// to its descender (in pt, see [`TextIndex::new`]).
+pub(crate) fn glyph_boxes(
+    item: &TextItem,
+    ts: Affine,
+) -> impl Iterator<Item = (&typst::text::Glyph, Rect)> {
+    let size = item.size.to_pt() as f32;
+    let metrics = item.font.metrics();
+    let ascent = metrics.ascender.get() as f32 * size;
+    let descent = -(metrics.descender.get() as f32) * size;
+
+    let mut x = 0.;
+    item.glyphs.iter().map(move |glyph| {
+        let advance = glyph.x_advance.get() as f32 * size;
+        let left = x + glyph.x_offset.get() as f32 * size;
+        // Zero-width glyphs (marks) still get a sliver to be hit.
+        let right = left + advance.max(size * 0.05);
+        x += advance;
+
+        let rect = bounding_rect([
+            ts.apply_pt(left, -ascent),
+            ts.apply_pt(right, -ascent),
+            ts.apply_pt(left, descent),
+            ts.apply_pt(right, descent),
+        ]);
+        (glyph, rect)
+    })
 }
 
 #[cfg(test)]

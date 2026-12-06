@@ -361,7 +361,7 @@ fn glyph_origins(glyphs: &[Glyph], size: Abs) -> Vec<(f32, f32)> {
 }
 
 /// Converts a Typst color (any color space) to GPUI's color.
-fn to_hsla(color: &Color) -> Hsla {
+pub(crate) fn to_hsla(color: &Color) -> Hsla {
     let rgb = color.to_rgb();
     Rgba {
         r: rgb.red.clamp(0., 1.),

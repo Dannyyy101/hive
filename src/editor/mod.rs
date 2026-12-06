@@ -9,9 +9,10 @@
 //!
 //! Markdown files are edited live: a [decorator](decoration) shows them
 //! rendered, with the syntax of the element under the cursor visible.
-//! Typst files are highlighted.
 //! Tables, code blocks and images are drawn as widgets by the app's
-//! [`RenderWidget`] until the cursor enters them.
+//! [`WidgetRenderer`] until the cursor enters them. Typst files are
+//! highlighted; live, every block of the last compiled document (see
+//! [`BlockMap`]) is a widget, drawn as its slice of the document.
 
 mod decoration;
 mod display_map;
@@ -20,7 +21,7 @@ mod layout;
 mod markdown;
 mod typst;
 
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter,
@@ -29,7 +30,7 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 
-pub use self::decoration::{Link, LinkKind, RenderWidget, Syntax};
+pub use self::decoration::{Language, Link, LinkKind, Syntax, Widget, WidgetRenderer};
 use self::{
     decoration::{Checkbox, Decorations, Decorator},
     element::EditorElement,
@@ -44,6 +45,7 @@ use crate::{
     search::{self, Matcher},
     text, theme,
 };
+use typst_gpui::BlockMap;
 
 actions!(
     editor,
@@ -202,12 +204,15 @@ pub struct Editor {
     live: bool,
     /// How the text is shown; empty for languages without a decorator.
     decorations: Rc<Decorations>,
-    /// Document generation, revision and decorator the decorations were
-    /// made for.
-    decorated: Option<(u64, u64, Option<DecoratorKind>)>,
+    /// What the decorations were made for.
+    decorated: Option<DecorationKey>,
+    /// The blocks of the Typst document last compiled for the live editor.
+    typst_blocks: Option<Arc<BlockMap>>,
+    /// Bumped whenever `typst_blocks` change.
+    typst_blocks_version: u64,
     /// Bumped whenever the decorations are made anew.
     decorations_version: u64,
-    render_widget: RenderWidget,
+    widgets: Rc<dyn WidgetRenderer>,
     find_bar: Entity<FindBar>,
     find: FindState,
     _subscriptions: Vec<Subscription>,
@@ -232,11 +237,14 @@ impl ScrollAnchor {
     }
 }
 
-/// Which [`Decorator`] a document is shown with.
+/// What decorations are made for: they are made again when it changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecoratorKind {
-    Markdown,
-    Typst,
+struct DecorationKey {
+    document: u64,
+    revision: u64,
+    language: Option<Language>,
+    live: bool,
+    typst_blocks: u64,
 }
 
 /// Files larger than this are shown undecorated: decorating runs on the
@@ -244,9 +252,10 @@ enum DecoratorKind {
 /// 100 KB in a release build).
 const DECORATE_LIMIT: usize = 512 * 1024;
 
-impl DecoratorKind {
-    /// Markdown is decorated only when shown `live`: its decorations
-    /// render it. Typst's only highlight the source, so they always apply.
+impl Language {
+    /// The language `document` is decorated as. Markdown is decorated only
+    /// when shown `live`: its decorations render it. Typst's only highlight
+    /// the source, so they always apply.
     fn for_document(document: &Document, live: bool) -> Option<Self> {
         if document.buffer.text().len() > DECORATE_LIMIT {
             return None;
@@ -258,13 +267,6 @@ impl DecoratorKind {
             Some(Self::Typst)
         } else {
             None
-        }
-    }
-
-    fn decorator(self) -> &'static dyn Decorator {
-        match self {
-            Self::Markdown => &Markdown,
-            Self::Typst => &Typst,
         }
     }
 }
@@ -313,8 +315,12 @@ impl Focusable for Editor {
 }
 
 impl Editor {
-    /// Widgets (tables, code blocks, images) are drawn by `render_widget`.
-    pub fn new(render_widget: RenderWidget, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Widgets (tables, code blocks, images) are drawn by `widgets`.
+    pub fn new(
+        widgets: Rc<dyn WidgetRenderer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let find_bar = cx.new(FindBar::new);
         let subscription = cx.subscribe_in(&find_bar, window, Self::on_find_event);
         Self {
@@ -331,8 +337,10 @@ impl Editor {
             live: true,
             decorations: Rc::default(),
             decorated: None,
+            typst_blocks: None,
+            typst_blocks_version: 0,
             decorations_version: 0,
-            render_widget,
+            widgets,
             find_bar,
             find: FindState::default(),
             _subscriptions: vec![subscription],
@@ -350,6 +358,8 @@ impl Editor {
         self.scroll_y = px(0.);
         self.layout = None;
         self.document_generation += 1;
+        // They belong to the previous text.
+        self.set_typst_blocks(None, cx);
         self.reveal_cursor(cx);
         let previous = std::mem::replace(&mut self.document, document);
         self.refresh_matches(cx);
@@ -399,8 +409,28 @@ impl Editor {
         }
     }
 
+    /// Shows the blocks of `blocks`, the Typst document last compiled for
+    /// the live editor, as its slices wherever the text still has their
+    /// source.
+    pub fn set_typst_blocks(&mut self, blocks: Option<Arc<BlockMap>>, cx: &mut Context<Self>) {
+        let same = match (&self.typst_blocks, &blocks) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            self.typst_blocks = blocks;
+            self.typst_blocks_version += 1;
+            cx.notify();
+        }
+    }
+
     fn buffer(&self) -> &Buffer {
         &self.document.buffer
+    }
+
+    /// The language the current decorations were made for.
+    fn language(&self) -> Option<Language> {
+        self.decorated.and_then(|key| key.language)
     }
 
     /// Runs `f` on the buffer, then scrolls the cursor into view.
@@ -453,15 +483,27 @@ impl Editor {
     /// Decorates the text again if it changed since the decorations were
     /// made. Parsing runs synchronously; it is fast enough for every edit.
     fn refresh_decorations(&mut self) {
-        let kind = DecoratorKind::for_document(&self.document, self.live);
-        let wanted = (self.document_generation, self.buffer().revision(), kind);
+        let language = Language::for_document(&self.document, self.live);
+        let wanted = DecorationKey {
+            document: self.document_generation,
+            revision: self.buffer().revision(),
+            language,
+            live: self.live,
+            typst_blocks: self.typst_blocks_version,
+        };
         if self.decorated == Some(wanted) {
             return;
         }
-        self.decorations = Rc::new(
-            kind.map(|kind| kind.decorator().decorate(self.buffer().text()))
-                .unwrap_or_default(),
-        );
+        let text = self.buffer().text();
+        self.decorations = Rc::new(match language {
+            Some(Language::Markdown) => Markdown.decorate(text),
+            Some(Language::Typst) => Typst {
+                live: self.live,
+                blocks: self.typst_blocks.as_deref(),
+            }
+            .decorate(text),
+            None => Decorations::default(),
+        });
         self.decorated = Some(wanted);
         self.decorations_version += 1;
     }
@@ -778,10 +820,33 @@ impl Editor {
 
     // --- Mouse -------------------------------------------------------------
 
-    fn offset_for_mouse(&mut self, position: Point<Pixels>, window: &mut Window) -> usize {
-        self.layout(window).map_or(0, |layout| {
-            layout.offset_for_position(layout.window_to_content(position))
-        })
+    /// The source offset shown at `position`, in window coordinates. On a
+    /// widget it's where the widget says it shows the source there, if it
+    /// can tell.
+    fn offset_for_mouse(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> usize {
+        let Some(layout) = self.layout(window) else {
+            return 0;
+        };
+        let position = layout.window_to_content(position);
+        if let Some((source, local)) = layout.widget_at_position(position)
+            && let Some(language) = self.language()
+        {
+            let widget = Widget {
+                language,
+                offset: source.start,
+                source: &self.buffer().text()[source.clone()],
+            };
+            let width = layout.bounds.size.width;
+            if let Some(offset) = self.widgets.offset_at(widget, local, width, cx) {
+                return (source.start + offset).min(source.end);
+            }
+        }
+        layout.offset_for_position(position)
     }
 
     fn on_mouse_down(
@@ -797,7 +862,7 @@ impl Editor {
         {
             return self.toggle(checkbox, cx);
         }
-        let offset = self.offset_for_mouse(event.position, window);
+        let offset = self.offset_for_mouse(event.position, window, cx);
         // Cmd/Ctrl+click follows a link; a plain click places the cursor.
         if event.modifiers.secondary()
             && let Some(link) = self.decorations.link_at(offset)
@@ -865,7 +930,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            let offset = self.offset_for_mouse(event.position, window);
+            let offset = self.offset_for_mouse(event.position, window, cx);
             self.change(cx, |buffer| buffer.move_to(offset, true));
         }
     }
@@ -1107,7 +1172,7 @@ impl Render for Editor {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{AnyElement, TestAppContext, VisualTestContext};
 
     use super::*;
 
@@ -1132,7 +1197,7 @@ mod tests {
     fn file_with_widgets<'a>(
         path: Option<&str>,
         text: &str,
-        widgets: impl FnOnce(&mut App) -> RenderWidget + 'static,
+        widgets: impl FnOnce(&mut App) -> Rc<dyn WidgetRenderer> + 'static,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Editor>, &'a mut VisualTestContext) {
         let path = path.map(|path| RelPath::new(path).expect("valid path"));
@@ -1160,11 +1225,17 @@ mod tests {
     const WIDGET_LINE: f32 = 10.;
 
     /// Draws a widget as a box [`WIDGET_LINE`] high per source line.
-    fn test_widget() -> RenderWidget {
-        Rc::new(|source, _, _| {
-            let lines = source.lines().count() as f32;
+    struct TestWidgets;
+
+    impl WidgetRenderer for TestWidgets {
+        fn render(&self, widget: Widget, _: &mut Window, _: &mut App) -> AnyElement {
+            let lines = widget.source.lines().count() as f32;
             div().w_full().h(px(WIDGET_LINE * lines)).into_any_element()
-        })
+        }
+    }
+
+    fn test_widget() -> Rc<dyn WidgetRenderer> {
+        Rc::new(TestWidgets)
     }
 
     fn text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
@@ -1382,8 +1453,8 @@ mod tests {
             path: Some(RelPath::new("big.md").expect("valid path")),
             ..Document::default()
         };
-        let kind = |len| DecoratorKind::for_document(&document(len), true);
-        assert_eq!(kind(DECORATE_LIMIT), Some(DecoratorKind::Markdown));
+        let kind = |len| Language::for_document(&document(len), true);
+        assert_eq!(kind(DECORATE_LIMIT), Some(Language::Markdown));
         assert_eq!(kind(DECORATE_LIMIT + 1), None);
     }
 
@@ -1394,11 +1465,11 @@ mod tests {
                 path: Some(RelPath::new(path).expect("valid path")),
                 ..Document::default()
             };
-            DecoratorKind::for_document(&document, live)
+            Language::for_document(&document, live)
         };
-        assert_eq!(kind("a.typ", true), Some(DecoratorKind::Typst));
-        assert_eq!(kind("a.typ", false), Some(DecoratorKind::Typst));
-        assert_eq!(kind("a.md", true), Some(DecoratorKind::Markdown));
+        assert_eq!(kind("a.typ", true), Some(Language::Typst));
+        assert_eq!(kind("a.typ", false), Some(Language::Typst));
+        assert_eq!(kind("a.md", true), Some(Language::Markdown));
         assert_eq!(kind("a.md", false), None);
         assert_eq!(kind("a.txt", true), None);
     }
@@ -1497,12 +1568,18 @@ mod tests {
             - one\n  - two\n1. three\n- [ ] four\n- [x] five\n\n> quote\n> > deeper\n\n\
             ```rust\nfn x() {}\n```\n\n| a | b |\n|:-:|--:|\n| 1 |\n\n---\n\n<div>html</div>\n\n\
             text ![alt](img/a.png) more ![[b.png|80]] ![x](https://x.org/a.png)\n\n###### small\n";
-        let markdown = |cx: &mut App| -> RenderWidget {
+        struct Markdown(Entity<markdown_gpui::Preview>);
+        impl WidgetRenderer for Markdown {
+            fn render(&self, widget: Widget, window: &mut Window, cx: &mut App) -> AnyElement {
+                self.0.update(cx, |preview, cx| {
+                    preview.render_block(widget.source, window, cx)
+                })
+            }
+        }
+        let markdown = |cx: &mut App| -> Rc<dyn WidgetRenderer> {
             let colors = theme::markdown_colors();
             let preview = cx.new(|_| markdown_gpui::Preview::new("/nowhere".into(), colors));
-            Rc::new(move |source, window, cx| {
-                preview.update(cx, |preview, cx| preview.render_block(source, window, cx))
-            })
+            Rc::new(Markdown(preview))
         };
         let (editor, cx) = file_with_widgets(Some("a.md"), SAMPLE, markdown, cx);
         move_cursor(&editor, SAMPLE.len(), cx);
@@ -1526,6 +1603,121 @@ mod tests {
                 "measured, not the one-row placeholder: {height:?}"
             );
         }
+    }
+
+    /// Draws Typst blocks as the preview draws them in the app.
+    struct Slices(Entity<typst_gpui::Preview>);
+
+    impl WidgetRenderer for Slices {
+        fn render(&self, widget: Widget, _: &mut Window, cx: &mut App) -> AnyElement {
+            self.0
+                .update(cx, |preview, cx| {
+                    preview.render_slice(widget.source, widget.offset, cx)
+                })
+                .expect("a slice for every widget")
+        }
+
+        fn offset_at(
+            &self,
+            widget: Widget,
+            position: Point<Pixels>,
+            width: Pixels,
+            cx: &mut App,
+        ) -> Option<usize> {
+            self.0
+                .read(cx)
+                .slice_offset(widget.source, widget.offset, position, width)
+        }
+    }
+
+    /// An editor showing the Typst `text` live, with the blocks of `text`
+    /// compiled, drawn by the preview.
+    fn typst_live<'a>(
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        let blocks = BlockMap::compile(text, 300.);
+        let preview_blocks = blocks.clone();
+        let slices = move |cx: &mut App| -> Rc<dyn WidgetRenderer> {
+            let colors = theme::preview_colors();
+            let preview = cx.new(|cx| typst_gpui::Preview::new("/nowhere".into(), colors, cx));
+            preview.update(cx, |preview, cx| preview.show_blocks(preview_blocks, cx));
+            Rc::new(Slices(preview))
+        };
+        let (editor, cx) = file_with_widgets(Some("a.typ"), text, slices, cx);
+        editor.update(cx, |editor, cx| editor.set_typst_blocks(Some(blocks), cx));
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    /// The display lines that are widgets, and their heights.
+    fn widget_heights(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<Pixels> {
+        editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            layout
+                .lines
+                .iter()
+                .filter(|line| line.widget)
+                .map(|line| line.line_height)
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn live_typst_blocks_are_drawn_as_slices(cx: &mut TestAppContext) {
+        const TEXT: &str = "#set text(12pt)\n= Title\n\nA paragraph.\n\n$ x^2 $\n\nlast\n";
+        let (editor, cx) = typst_live(TEXT, cx);
+        let heights = widget_heights(&editor, cx);
+        assert_eq!(heights.len(), 4, "the cursor is on the set rule");
+        let row = editor.read_with(cx, |editor, _| {
+            editor.layout.as_ref().unwrap().key.line_height
+        });
+        for height in heights {
+            assert!(
+                height > px(0.) && height != row,
+                "measured, not the one-row placeholder: {height:?}"
+            );
+        }
+
+        move_cursor(&editor, TEXT.find("paragraph").unwrap(), cx);
+        cx.run_until_parked();
+        assert_eq!(widget_heights(&editor, cx).len(), 3, "it shows its source");
+
+        editor.update(cx, |editor, cx| editor.set_live(false, cx));
+        cx.run_until_parked();
+        assert!(widget_heights(&editor, cx).is_empty(), "source again");
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_slice_puts_the_cursor_at_the_source_shown_there(cx: &mut TestAppContext) {
+        const TEXT: &str = "= Title\n\n  Hello world\n";
+        let (editor, cx) = typst_live(TEXT, cx);
+        // The cursor is in the heading; the paragraph is display line 2.
+        let click = |x: f32, editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+            let at = editor.read_with(cx, |editor, _| {
+                let layout = editor.layout.as_ref().expect("laid out");
+                let line = &layout.lines[2];
+                assert!(line.widget);
+                let x = if x < 0. {
+                    layout.bounds.size.width + px(x)
+                } else {
+                    px(x)
+                };
+                layout.content_to_window(point(x, line.top + line.height() / 2.))
+            });
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cursor(editor, cx)
+        };
+
+        assert_eq!(
+            click(1., &editor, cx),
+            TEXT.find('H').unwrap(),
+            "before the H"
+        );
+        move_cursor(&editor, 0, cx);
+        cx.run_until_parked();
+        let end = TEXT.find("world").unwrap() + "world".len();
+        assert_eq!(click(-1., &editor, cx), end, "past the end of the line");
     }
 
     #[gpui::test]

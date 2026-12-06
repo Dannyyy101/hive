@@ -12,7 +12,7 @@ use typst::{
 };
 use typst_layout::PagedDocument;
 
-use crate::{selection::TextIndex, world::PreviewWorld};
+use crate::{selection::TextIndex, slices::BlockMap, world::PreviewWorld};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -29,11 +29,15 @@ pub struct Diagnostic {
     pub location: Option<String>,
 }
 
-/// A laid out document and its text index, both built on the compile
-/// thread so the UI only has to swap them in.
+/// A laid out document and its text index (or its blocks, compiled
+/// inline), built on the compile thread so the UI only has to swap them
+/// in.
 pub struct Compiled {
     pub document: Arc<PagedDocument>,
+    /// Empty when compiled inline: only the preview selects text.
     pub text: TextIndex,
+    /// When compiled inline.
+    pub blocks: Option<Arc<BlockMap>>,
 }
 
 pub struct Outcome {
@@ -50,10 +54,21 @@ pub fn compile(world: &PreviewWorld) -> Outcome {
 
     let mut diagnostics = Vec::new();
     let compiled = match output {
-        Ok(document) => Some(Compiled {
-            text: TextIndex::new(&document),
-            document: Arc::new(document),
-        }),
+        Ok(document) => {
+            let document = Arc::new(document);
+            Some(match world.inline() {
+                Some(_) => Compiled {
+                    text: TextIndex::default(),
+                    blocks: Some(Arc::new(BlockMap::new(world, document.clone()))),
+                    document,
+                },
+                None => Compiled {
+                    text: TextIndex::new(&document),
+                    blocks: None,
+                    document,
+                },
+            })
+        }
         Err(errors) => {
             diagnostics.extend(errors.iter().map(|d| convert(world, d)));
             None

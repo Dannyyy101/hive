@@ -8,17 +8,50 @@
 //! parsed again.
 //!
 //! A closed node can also be shown as a widget instead of its lines (a
-//! table, a code block, an image), drawn by a [`RenderWidget`].
+//! table, a code block, an image), drawn by a [`WidgetRenderer`].
 
-use std::{ops::Range, rc::Rc};
+use std::ops::Range;
 
-use gpui::{AnyElement, App, Window};
+use gpui::{AnyElement, App, Pixels, Point, Window};
 
-/// Draws the source of a closed widget node (a table, a code block, a
-/// paragraph with images) as the element shown in place of its lines.
-/// Called every frame for the widgets on screen; the element's height is
-/// measured with the editor's width.
-pub type RenderWidget = Rc<dyn Fn(&str, &mut Window, &mut App) -> AnyElement>;
+/// Draws closed widget nodes (a table, a code block, a paragraph with
+/// images) as the elements shown in place of their lines.
+pub trait WidgetRenderer {
+    /// The element shown for `widget`. Called every frame for the widgets
+    /// on screen; its height is measured with the editor's width.
+    fn render(&self, widget: Widget, window: &mut Window, cx: &mut App) -> AnyElement;
+
+    /// Where in `widget.source` the source of what the widget shows at
+    /// `position` is (relative to its top left, the widget laid out
+    /// `width` wide): a click there puts the cursor there. `None` if it
+    /// can't tell; the click then lands at the widget's start.
+    fn offset_at(
+        &self,
+        _widget: Widget,
+        _position: Point<Pixels>,
+        _width: Pixels,
+        _cx: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+/// A closed widget node, to be drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Widget<'a> {
+    pub language: Language,
+    /// Where its lines start in the text.
+    pub offset: usize,
+    /// Its lines.
+    pub source: &'a str,
+}
+
+/// The languages the editor decorates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Markdown,
+    Typst,
+}
 
 /// Turns a language's source into decorations. Runs on every edit, so it
 /// must be fast.

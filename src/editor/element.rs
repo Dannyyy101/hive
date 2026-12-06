@@ -9,8 +9,7 @@ use gpui::{
 };
 
 use super::{
-    Editor,
-    decoration::RenderWidget,
+    Editor, Language, Widget, WidgetRenderer,
     layout::{ShapeStyle, TextLayout},
 };
 use crate::theme;
@@ -94,7 +93,7 @@ impl Element for EditorElement {
             let cache = std::mem::take(&mut editor.shape_cache);
             (key, editor.decorations.clone(), cache, editor.anchor.take())
         });
-        let render = self.editor.read(cx).render_widget.clone();
+        let widgets = self.editor.read(cx).widgets.clone();
         let shaped = cache.layout(
             key.clone(),
             self.editor.read(cx).buffer().text(),
@@ -107,16 +106,15 @@ impl Element for EditorElement {
         // loaded since changes their height), are measured; if a height
         // changed, the lines below move.
         let sources = self.widget_sources(&layout, cx);
-        let mut widgets: Vec<(usize, AnyElement)> = Vec::new();
+        let mut measured: Vec<(usize, AnyElement)> = Vec::new();
         let mut changed = false;
-        for (ix, source) in &sources {
-            let line = &layout.lines[*ix];
+        for source in &sources {
+            let line = &layout.lines[source.line];
             let on_screen = line.is_within(scroll_y, scroll_y + bounds.size.height);
-            if on_screen || cache.widget_height(source).is_none() {
-                let (element, height) =
-                    measure(&render, *ix, source, bounds.size.width, window, cx);
-                changed |= cache.set_widget_height(source, height);
-                widgets.push((*ix, element));
+            if on_screen || cache.widget_height(&source.source).is_none() {
+                let (element, height) = measure(&*widgets, source, bounds.size.width, window, cx);
+                changed |= cache.set_widget_height(&source.source, height);
+                measured.push((source.line, element));
             }
         }
         if changed {
@@ -186,19 +184,19 @@ impl Element for EditorElement {
         // The widgets on screen after scrolling, where their lines are.
         let mut on_screen = Vec::new();
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (ix, source) in sources {
-                let line = &layout.lines[ix];
+            for source in sources {
+                let line = &layout.lines[source.line];
                 if !line.is_within(scroll_y, scroll_y + bounds.size.height) {
                     continue;
                 }
-                let element = match widgets.iter().position(|(measured, _)| *measured == ix) {
-                    Some(at) => widgets.swap_remove(at).1,
+                let element = match measured.iter().position(|(ix, _)| *ix == source.line) {
+                    Some(at) => measured.swap_remove(at).1,
                     None => {
                         // Scrolled into view just now: measured late, so a
                         // changed height only shows on the next frame.
                         let (element, height) =
-                            measure(&render, ix, &source, bounds.size.width, window, cx);
-                        if cache.set_widget_height(&source, height) {
+                            measure(&*widgets, &source, bounds.size.width, window, cx);
+                        if cache.set_widget_height(&source.source, height) {
                             window.request_animation_frame();
                         }
                         element
@@ -288,37 +286,60 @@ impl Element for EditorElement {
     }
 }
 
+/// A widget line of the layout.
+struct WidgetSource {
+    /// Its display line.
+    line: usize,
+    language: Language,
+    /// Where its source starts in the text.
+    offset: usize,
+    source: String,
+}
+
 impl EditorElement {
-    /// The source of every widget line in `layout`, by line index.
-    fn widget_sources(&self, layout: &TextLayout, cx: &App) -> Vec<(usize, String)> {
-        let text = self.editor.read(cx).buffer().text();
+    /// The widget lines in `layout`.
+    fn widget_sources(&self, layout: &TextLayout, cx: &App) -> Vec<WidgetSource> {
+        let editor = self.editor.read(cx);
+        let Some(language) = editor.language() else {
+            return Vec::new();
+        };
+        let text = editor.buffer().text();
         layout
             .map
             .lines()
             .iter()
             .enumerate()
             .filter(|(_, line)| line.widget)
-            .map(|(ix, line)| (ix, text[line.source.clone()].to_string()))
+            .map(|(ix, line)| WidgetSource {
+                line: ix,
+                language,
+                offset: line.source.start,
+                source: text[line.source.clone()].to_string(),
+            })
             .collect()
     }
 }
 
-/// The widget for `source` on display line `ix`, laid out at `width`, and
-/// its height. Each widget gets an id of its own, so the element state of
-/// its contents (e.g. a link's pressed state) isn't shared with another
-/// widget's that has the same ids.
+/// The widget at `source`, laid out at `width`, and its height. Each
+/// widget gets an id of its own, so the element state of its contents
+/// (e.g. a link's pressed state) isn't shared with another widget's that
+/// has the same ids.
 fn measure(
-    render: &RenderWidget,
-    ix: usize,
-    source: &str,
+    widgets: &dyn WidgetRenderer,
+    source: &WidgetSource,
     width: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> (AnyElement, Pixels) {
+    let widget = Widget {
+        language: source.language,
+        offset: source.offset,
+        source: &source.source,
+    };
     let mut element = div()
-        .id(("widget", ix))
+        .id(("widget", source.line))
         .w_full()
-        .child(render(source, window, cx))
+        .child(widgets.render(widget, window, cx))
         .into_any_element();
     let available = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
     let height = element.layout_as_root(available, window, cx).height;
