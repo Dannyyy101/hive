@@ -70,7 +70,8 @@ the document (with `Shift` to select) and `Cmd+Backspace` / `Cmd+Delete`
 to delete to the row's start / end.
 
 Opening a `.typ` file shows a live preview to the right of the editor; it
-compiles the unsaved text, so changes appear while typing.
+compiles the unsaved text, so changes appear while typing. The source in
+the editor is syntax-highlighted.
 
 `.md` files can get a rendered Markdown preview the same way: CommonMark with
 GitHub's tables, task lists and strikethrough, plus Obsidian-style wiki
@@ -106,7 +107,7 @@ incremental.
 | `src/module.rs` | `Module` trait: name, icon, tint, tile kind, summary, full view |
 | `src/notes.rs`  | Notes module: editor and preview, view modes, file operations, changes on disk |
 | `src/placeholder.rs` | Tiles without a module yet: “coming soon” and “+” |
-| `src/editor/`   | Multi-line text editor (wrapping, selection, IME); display map, live Markdown decorations and widgets |
+| `src/editor/`   | Multi-line text editor (wrapping, selection, IME); display map, live Markdown decorations and widgets, Typst highlighting |
 | `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
 | `src/search.rs` | Plain and regex search, replacements, match navigation |
 | `src/honeycomb.rs` | Axial hex grid of equal tiles: fixed gap, fading decoration, scaling, hit testing |
@@ -117,7 +118,7 @@ incremental.
 | `src/theme.rs`  | Color palette                                      |
 | `src/assets.rs` | Bundled files for GPUI (icons from `assets/icons/`) |
 | `crates/markdown-gpui/` | Markdown → GPUI: parses on a background thread, resolves links and wiki links, draws one scrolling column; source nodes and markers for live editing |
-| `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
+| `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item); block nodes and highlighting for live editing |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
 | `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock), `hive.icns` (macOS app bundle) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |
 | `src/dock_icon.rs` | Sets the Dock icon on macOS at startup              |

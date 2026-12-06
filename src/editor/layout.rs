@@ -476,6 +476,7 @@ fn shape(
                 TextColor::Text => style.color,
                 TextColor::Link => rgb(theme::ACCENT).into(),
                 TextColor::Muted => rgb(theme::TEXT_MUTED).into(),
+                TextColor::Syntax(syntax) => rgb(theme::syntax(syntax)).into(),
             };
             TextRun {
                 len: run.len,

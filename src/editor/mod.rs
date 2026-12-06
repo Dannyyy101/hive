@@ -9,6 +9,7 @@
 //!
 //! Markdown files are edited live: a [decorator](decoration) shows them
 //! rendered, with the syntax of the element under the cursor visible.
+//! Typst files are highlighted.
 //! Tables, code blocks and images are drawn as widgets by the app's
 //! [`RenderWidget`] until the cursor enters them.
 
@@ -17,6 +18,7 @@ mod display_map;
 mod element;
 mod layout;
 mod markdown;
+mod typst;
 
 use std::{ops::Range, rc::Rc};
 
@@ -27,12 +29,13 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 
-pub use self::decoration::{Link, LinkKind, RenderWidget};
+pub use self::decoration::{Link, LinkKind, RenderWidget, Syntax};
 use self::{
     decoration::{Checkbox, Decorations, Decorator},
     element::EditorElement,
     layout::{ShapeCache, ShapeKey, ShapeStyle, TextLayout},
     markdown::Markdown,
+    typst::Typst,
 };
 use crate::{
     buffer::{AfterReplace, Buffer, Motion},
@@ -233,6 +236,7 @@ impl ScrollAnchor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecoratorKind {
     Markdown,
+    Typst,
 }
 
 /// Files larger than this are shown undecorated: decorating runs on the
@@ -241,20 +245,26 @@ enum DecoratorKind {
 const DECORATE_LIMIT: usize = 512 * 1024;
 
 impl DecoratorKind {
-    fn for_document(document: &Document) -> Option<Self> {
+    /// Markdown is decorated only when shown `live`: its decorations
+    /// render it. Typst's only highlight the source, so they always apply.
+    fn for_document(document: &Document, live: bool) -> Option<Self> {
         if document.buffer.text().len() > DECORATE_LIMIT {
             return None;
         }
-        document
-            .path
-            .as_ref()
-            .filter(|path| path.is_markdown())
-            .map(|_| Self::Markdown)
+        let path = document.path.as_ref()?;
+        if path.is_markdown() && live {
+            Some(Self::Markdown)
+        } else if path.is_typst() {
+            Some(Self::Typst)
+        } else {
+            None
+        }
     }
 
     fn decorator(self) -> &'static dyn Decorator {
         match self {
             Self::Markdown => &Markdown,
+            Self::Typst => &Typst,
         }
     }
 }
@@ -443,7 +453,7 @@ impl Editor {
     /// Decorates the text again if it changed since the decorations were
     /// made. Parsing runs synchronously; it is fast enough for every edit.
     fn refresh_decorations(&mut self) {
-        let kind = DecoratorKind::for_document(&self.document).filter(|_| self.live);
+        let kind = DecoratorKind::for_document(&self.document, self.live);
         let wanted = (self.document_generation, self.buffer().revision(), kind);
         if self.decorated == Some(wanted) {
             return;
@@ -1372,9 +1382,25 @@ mod tests {
             path: Some(RelPath::new("big.md").expect("valid path")),
             ..Document::default()
         };
-        let kind = |len| DecoratorKind::for_document(&document(len));
+        let kind = |len| DecoratorKind::for_document(&document(len), true);
         assert_eq!(kind(DECORATE_LIMIT), Some(DecoratorKind::Markdown));
         assert_eq!(kind(DECORATE_LIMIT + 1), None);
+    }
+
+    #[test]
+    fn typst_is_highlighted_in_every_view_markdown_rendered_only_live() {
+        let kind = |path: &str, live| {
+            let document = Document {
+                path: Some(RelPath::new(path).expect("valid path")),
+                ..Document::default()
+            };
+            DecoratorKind::for_document(&document, live)
+        };
+        assert_eq!(kind("a.typ", true), Some(DecoratorKind::Typst));
+        assert_eq!(kind("a.typ", false), Some(DecoratorKind::Typst));
+        assert_eq!(kind("a.md", true), Some(DecoratorKind::Markdown));
+        assert_eq!(kind("a.md", false), None);
+        assert_eq!(kind("a.txt", true), None);
     }
 
     #[gpui::test]
