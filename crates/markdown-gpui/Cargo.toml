@@ -1,0 +1,15 @@
+[package]
+name = "markdown-gpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Parses Markdown in the background and shows it in GPUI."
+publish = false
+
+[dependencies]
+gpui.workspace = true
+# Only the parser; HTML output and the CLI aren't needed.
+pulldown-cmark = { version = "0.13.6", default-features = false }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
