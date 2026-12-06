@@ -2,7 +2,7 @@
 //! `MATCH*` are `0xRRGGBBAA` for [`gpui::rgba`]).
 //!
 //! The only place colors are defined: views use these constants, and the
-//! Typst preview gets them through [`preview_colors`].
+//! previews get them through [`preview_colors`] and [`markdown_colors`].
 
 /// Window background.
 pub const BG: u32 = 0x12131a;
@@ -45,5 +45,18 @@ pub fn preview_colors() -> typst_gpui::Colors {
         error: ERROR,
         warning: ACCENT,
         selection: SELECTION,
+    }
+}
+
+/// The palette in the shape the Markdown preview takes it.
+pub fn markdown_colors() -> markdown_gpui::Colors {
+    markdown_gpui::Colors {
+        background: BG,
+        surface: SURFACE,
+        border: BORDER,
+        text: TEXT,
+        muted: TEXT_MUTED,
+        link: ACCENT,
+        code: BORDER,
     }
 }

@@ -36,6 +36,13 @@ On macOS it's `Cmd` instead of `Ctrl`, except find and replace: `Cmd+Alt+F`
 Opening a `.typ` file shows a live preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing.
 
+`.md` files get a rendered Markdown preview the same way: CommonMark with
+GitHub's tables, task lists and strikethrough, plus Obsidian-style wiki
+links (`[[Note]]`, `[[Note|label]]`, `[[#Heading]]`, `![[image.png]]`).
+Images and links resolve against the file's folder. Clicking a link to a
+file opens it in Hive; clicking a wiki link to a note that doesn't exist
+yet creates it.
+
 First build pulls in the whole GPUI tree and takes a while; later builds are
 incremental.
 
@@ -58,6 +65,7 @@ incremental.
 | `src/text.rs`   | UTF-8 ↔ UTF-16 offset conversion                   |
 | `src/theme.rs`  | Color palette                                      |
 | `src/assets.rs` | Bundled files for GPUI (icons from `assets/icons/`) |
+| `crates/markdown-gpui/` | Markdown → GPUI: parses on a background thread, resolves links and wiki links, draws one scrolling column |
 | `crates/typst-gpui/` | Typst → GPUI: compiles on a background thread, paints pages natively (glyphs, shapes, images; raster fallback per item) |
 | `docs/`         | Design notes (e.g. Typst compile/watch integration) |
 | `assets/logo/`  | App icon: SVGs, `hive.ico` (Windows), `hive.png` (macOS Dock) and `generate.py`, which draws them all (`python3 assets/logo/generate.py`, needs `rsvg-convert`) |

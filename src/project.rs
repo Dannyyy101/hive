@@ -57,9 +57,19 @@ impl RelPath {
     }
 
     pub fn is_typst(&self) -> bool {
-        self.0
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("typ"))
+        self.has_extension(&["typ"])
+    }
+
+    pub fn is_markdown(&self) -> bool {
+        self.has_extension(&["md", "markdown"])
+    }
+
+    fn has_extension(&self, extensions: &[&str]) -> bool {
+        self.0.rsplit_once('.').is_some_and(|(_, ext)| {
+            extensions
+                .iter()
+                .any(|wanted| ext.eq_ignore_ascii_case(wanted))
+        })
     }
 }
 
@@ -372,6 +382,17 @@ fn write_atomic(target: &Path, contents: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rel_path_kinds() {
+        let p = |s| RelPath::new(s).unwrap();
+        assert!(p("a/b.typ").is_typst());
+        assert!(p("B.MD").is_markdown());
+        assert!(p("x.markdown").is_markdown());
+        assert!(!p("a.typ").is_markdown());
+        assert!(!p("md").is_markdown());
+        assert!(!p("notes.txt").is_typst());
+    }
 
     #[test]
     fn rel_path_normalizes_and_stays_inside() {

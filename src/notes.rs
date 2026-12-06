@@ -1,5 +1,6 @@
-//! The notes module in the hub: the editor with the Typst preview beside
-//! it, and the documents of the workspace folder behind them.
+//! The notes module in the hub: the editor with a preview beside it
+//! (Typst for `.typ`, Markdown for `.md`), and the documents of the
+//! workspace folder behind them.
 //!
 //! The window around it ([`crate::app::Hive`]) owns the palette and the
 //! notice bar; this module asks for them through [`NotesEvent`].
@@ -8,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, EventEmitter, Focusable as _, Render, SharedString,
-    Subscription, Window, div, prelude::*, rgb,
+    Subscription, Task, Window, div, prelude::*, rgb,
 };
 
+use markdown_gpui::{Preview as MarkdownPreview, PreviewEvent};
 use typst_gpui::Preview;
 
 use crate::{
@@ -19,6 +21,7 @@ use crate::{
     project::{DiskChange, Document, FileError, Project, RelPath, SaveMode},
     theme, ui_text,
     watcher::Watcher,
+    workspace,
 };
 
 pub enum NotesEvent {
@@ -39,9 +42,17 @@ pub struct Notes {
     /// Compiled view of the open file, shown beside the editor for `.typ`
     /// files.
     preview: Entity<Preview>,
-    /// File and editor revision the preview was last given, so it only
-    /// recompiles on actual edits.
+    /// Rendered view of the open file, shown beside the editor for `.md`
+    /// files.
+    markdown: Entity<MarkdownPreview>,
+    /// File and editor revision a preview was last given, so it only
+    /// updates on actual edits.
     previewed: Option<(RelPath, u64)>,
+    /// The Markdown preview's list of files (for wiki links) may be out of
+    /// date: files changed on disk since it was made.
+    files_stale: bool,
+    /// Listing the workspace's files for the Markdown preview.
+    listing: Option<Task<()>>,
     /// File whose next save may overwrite changes made outside of Hive:
     /// the user was warned once and saved again.
     confirm_overwrite: Option<RelPath>,
@@ -56,6 +67,7 @@ impl Notes {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| Editor::new(window, cx));
         let preview = cx.new(|cx| Preview::new(root.clone(), theme::preview_colors(), cx));
+        let markdown = cx.new(|_| MarkdownPreview::new(root.clone(), theme::markdown_colors()));
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |_, _, event, window, cx| match event {
                 EditorEvent::Close => window.dispatch_action(Box::new(BackToComb), cx),
@@ -66,12 +78,28 @@ impl Notes {
                 this.sync_preview(cx);
                 cx.notify();
             }),
+            // Links in Markdown lead to other files, or create the note a
+            // wiki link names.
+            cx.subscribe(&markdown, |this, _, event, cx| {
+                let (PreviewEvent::OpenFile(path) | PreviewEvent::CreateNote(path)) = event;
+                let path = match RelPath::new(path) {
+                    Ok(path) => path,
+                    Err(error) => return this.notify_user(error.to_string(), cx),
+                };
+                match event {
+                    PreviewEvent::OpenFile(_) => this.open_file(&path, cx),
+                    PreviewEvent::CreateNote(_) => this.create_file(&path, cx),
+                }
+            }),
         ];
         Self {
             project: Project::new(root),
             editor,
             preview,
+            markdown,
             previewed: None,
+            files_stale: true,
+            listing: None,
             confirm_overwrite: None,
             watcher: None,
             _subscriptions: subscriptions,
@@ -94,11 +122,15 @@ impl Notes {
         self.project.root()
     }
 
-    /// Hands the editor's text to the preview if it's a Typst file that
-    /// changed since last time.
+    /// Hands the editor's text to the matching preview if it's a Typst or
+    /// Markdown file that changed since last time.
     fn sync_preview(&mut self, cx: &mut Context<Self>) {
         let document = self.editor.read(cx).document();
-        let Some(path) = document.path.as_ref().filter(|path| path.is_typst()) else {
+        let Some(path) = document
+            .path
+            .as_ref()
+            .filter(|path| path.is_typst() || path.is_markdown())
+        else {
             return;
         };
         let key = (path.clone(), document.buffer.revision());
@@ -106,10 +138,37 @@ impl Notes {
             return;
         }
         let text = document.buffer.text().to_string();
-        self.preview.update(cx, |preview, cx| {
-            preview.set_source(key.0.as_str(), &text, cx)
-        });
+        if key.0.is_typst() {
+            self.preview.update(cx, |preview, cx| {
+                preview.set_source(key.0.as_str(), &text, cx)
+            });
+        } else {
+            self.markdown.update(cx, |preview, cx| {
+                preview.set_source(key.0.as_str(), &text, cx)
+            });
+            if self.files_stale {
+                self.list_files(cx);
+            }
+        }
         self.previewed = Some(key);
+    }
+
+    /// Hands the workspace's files to the Markdown preview, listed in the
+    /// background, so wiki links find their notes.
+    fn list_files(&mut self, cx: &mut Context<Self>) {
+        self.files_stale = false;
+        let root = self.project.root().to_path_buf();
+        self.listing = Some(cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_spawn(async move { workspace::list_files(&root) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.listing = None;
+                this.markdown
+                    .update(cx, |preview, cx| preview.set_files(files, cx));
+            })
+            .ok();
+        }));
     }
 
     fn notify_user(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -290,8 +349,10 @@ impl Notes {
     /// Reacts to files changed outside of Hive: the open document reloads
     /// (or warns, if it has unsaved changes), parked clean buffers are
     /// dropped so they're read again, and the preview recompiles because
-    /// an import or image may have changed.
+    /// an import or image may have changed. Files may have come or gone,
+    /// so wiki links are looked up again.
     fn on_disk_changes(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.files_stale = true;
         let open = self.editor.read(cx).document().path.clone();
         let mut others_changed = false;
         let paths: Vec<RelPath> = paths
@@ -308,6 +369,9 @@ impl Notes {
         }
         if others_changed && open.as_ref().is_some_and(RelPath::is_typst) {
             self.preview.update(cx, |preview, cx| preview.recompile(cx));
+        }
+        if open.as_ref().is_some_and(RelPath::is_markdown) {
+            self.list_files(cx);
         }
     }
 
@@ -374,7 +438,11 @@ impl Render for Notes {
             .as_ref()
             .map_or_else(|| ui_text::UNTITLED.to_string(), RelPath::to_string);
         let dirty = document.buffer.is_dirty();
-        let show_preview = document.path.as_ref().is_some_and(RelPath::is_typst);
+        let preview: Option<AnyView> = match &document.path {
+            Some(path) if path.is_typst() => Some(self.preview.clone().into()),
+            Some(path) if path.is_markdown() => Some(self.markdown.clone().into()),
+            _ => None,
+        };
         // Files with changes that were switched away from.
         let unsaved_elsewhere = self.project.unsaved().len();
 
@@ -404,14 +472,14 @@ impl Render for Notes {
                     .flex_1()
                     .min_h_0()
                     .child(div().flex_1().min_w_0().child(self.editor.clone()))
-                    .when(show_preview, |body| {
+                    .when_some(preview, |body, preview| {
                         body.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .border_l_1()
                                 .border_color(rgb(theme::BORDER))
-                                .child(self.preview.clone()),
+                                .child(preview),
                         )
                     }),
             )
