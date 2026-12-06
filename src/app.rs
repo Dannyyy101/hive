@@ -203,8 +203,12 @@ impl Hive {
         // Every event ends the palette; actions below may then move focus
         // on (e.g. into the editor).
         self.close_palette(window, cx);
-        if let PaletteEvent::Save = event {
-            return self.notes.update(cx, |notes, cx| notes.save_file(cx));
+        match *event {
+            PaletteEvent::Save => return self.notes.update(cx, |notes, cx| notes.save_file(cx)),
+            PaletteEvent::View(mode) => {
+                return self.notes.update(cx, |notes, cx| notes.set_view(mode, cx));
+            }
+            _ => {}
         }
         let (PaletteEvent::Open(path)
         | PaletteEvent::Create(path)
@@ -222,7 +226,7 @@ impl Hive {
             PaletteEvent::Create(_) => notes.create_file(&path, cx),
             PaletteEvent::SaveAs(_) => notes.save_as(path, cx),
             PaletteEvent::Delete(_) => notes.delete_file(&path, cx),
-            PaletteEvent::Save | PaletteEvent::Dismiss => {}
+            PaletteEvent::Save | PaletteEvent::View(_) | PaletteEvent::Dismiss => {}
         });
     }
 

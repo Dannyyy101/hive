@@ -72,7 +72,7 @@ to delete to the row's start / end.
 Opening a `.typ` file shows a live preview to the right of the editor; it
 compiles the unsaved text, so changes appear while typing.
 
-`.md` files get a rendered Markdown preview the same way: CommonMark with
+`.md` files can get a rendered Markdown preview the same way: CommonMark with
 GitHub's tables, task lists and strikethrough, plus Obsidian-style wiki
 links (`[[Note]]`, `[[Note|label]]`, `[[#Heading]]`, `![[image.png]]`).
 Images and links resolve against the file's folder. Clicking a link to a
@@ -81,10 +81,17 @@ yet creates it. Images from the web aren't loaded, so opening a note
 never contacts other hosts; clicking their placeholder opens them in the
 browser.
 
-In the editor itself, `.md` files are edited live: headings, emphasis,
-inline code, links and list bullets are shown rendered, and only the
-element under the cursor shows its Markdown syntax. `Ctrl+Click` (`Cmd+Click`
-on macOS) on a link follows it like a click in the preview.
+By default, though, `.md` files are edited live in the editor itself:
+headings, emphasis, inline code, links and list bullets are shown rendered,
+and tables, code blocks and images are drawn like in the preview. Only the
+element under the cursor shows its Markdown syntax; clicking a table or
+code block, or moving into it with the arrow keys, opens it. Task
+checkboxes tick and untick with a click. `Ctrl+Click` (`Cmd+Click` on
+macOS) on a link follows it like a click in the preview.
+
+The palette's *View* commands switch the open file's language between
+*Live*, *Source* (plain text) and *Split* (plain text beside the preview).
+Markdown starts in *Live*, Typst in *Split*; Typst can't be edited live yet.
 
 First build pulls in the whole GPUI tree and takes a while; later builds are
 incremental.
@@ -97,9 +104,9 @@ incremental.
 | `src/app.rs`    | `Hive` root view: the comb, the module on screen, palette and quitting |
 | `src/comb.rs`   | Honeycomb screen: tiles with module summaries, fading grid, hover, clicks |
 | `src/module.rs` | `Module` trait: name, icon, tint, tile kind, summary, full view |
-| `src/notes.rs`  | Notes module: editor and preview, file operations, changes on disk |
+| `src/notes.rs`  | Notes module: editor and preview, view modes, file operations, changes on disk |
 | `src/placeholder.rs` | Tiles without a module yet: “coming soon” and “+” |
-| `src/editor/`   | Multi-line text editor (wrapping, selection, IME); display map and live Markdown decorations |
+| `src/editor/`   | Multi-line text editor (wrapping, selection, IME); display map, live Markdown decorations and widgets |
 | `src/find_bar.rs` | Find bar above the editor (search and replace fields) |
 | `src/search.rs` | Plain and regex search, replacements, match navigation |
 | `src/honeycomb.rs` | Axial hex grid of equal tiles: fixed gap, fading decoration, scaling, hit testing |

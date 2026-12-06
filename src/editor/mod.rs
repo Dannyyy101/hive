@@ -194,6 +194,9 @@ pub struct Editor {
     shape_cache: ShapeCache,
     /// Bumped whenever another document is shown.
     document_generation: u64,
+    /// Whether languages with a decorator are shown live (rendered), not
+    /// as plain source.
+    live: bool,
     /// How the text is shown; empty for languages without a decorator.
     decorations: Rc<Decorations>,
     /// Document generation, revision and decorator the decorations were
@@ -315,6 +318,7 @@ impl Editor {
             layout: None,
             shape_cache: ShapeCache::default(),
             document_generation: 0,
+            live: true,
             decorations: Rc::default(),
             decorated: None,
             decorations_version: 0,
@@ -372,6 +376,19 @@ impl Editor {
         self.document.disk_version = version;
     }
 
+    #[cfg(test)]
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Shows the text live (rendered) or as plain source.
+    pub fn set_live(&mut self, live: bool, cx: &mut Context<Self>) {
+        if self.live != live {
+            self.live = live;
+            cx.notify();
+        }
+    }
+
     fn buffer(&self) -> &Buffer {
         &self.document.buffer
     }
@@ -416,7 +433,7 @@ impl Editor {
     /// Decorates the text again if it changed since the decorations were
     /// made. Parsing runs synchronously; it is fast enough for every edit.
     fn refresh_decorations(&mut self) {
-        let kind = DecoratorKind::for_document(&self.document);
+        let kind = DecoratorKind::for_document(&self.document).filter(|_| self.live);
         let wanted = (self.document_generation, self.buffer().revision(), kind);
         if self.decorated == Some(wanted) {
             return;
