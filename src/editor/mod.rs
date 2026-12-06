@@ -1094,6 +1094,16 @@ mod tests {
         text: &str,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        file_with_widgets(path, text, |_| test_widget(), cx)
+    }
+
+    /// Like [`file_with`], with widgets drawn by what `widgets` returns.
+    fn file_with_widgets<'a>(
+        path: Option<&str>,
+        text: &str,
+        widgets: impl FnOnce(&mut App) -> RenderWidget + 'static,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Editor>, &'a mut VisualTestContext) {
         let path = path.map(|path| RelPath::new(path).expect("valid path"));
         cx.update(|cx| {
             bind_keys(cx);
@@ -1101,7 +1111,7 @@ mod tests {
         });
         let text = text.to_string();
         let (editor, cx) = cx.add_window_view(move |window, cx| {
-            let mut editor = Editor::new(test_widget(), window, cx);
+            let mut editor = Editor::new(widgets(cx), window, cx);
             let document = Document {
                 buffer: Buffer::from_file(&text),
                 path,
@@ -1415,6 +1425,45 @@ mod tests {
         assert_eq!(cursor(&editor, cx), CODE_BLOCK.start, "at its start");
         assert_eq!(widget_line(&editor, 2, cx), None);
         assert_eq!(shown_line(&editor, 2, cx), "```", "its source");
+    }
+
+    /// Every widget of the Markdown preview's sample document, drawn by
+    /// the preview's renderer as in the app, is laid out and measured.
+    #[gpui::test]
+    fn the_preview_draws_the_widgets(cx: &mut TestAppContext) {
+        const SAMPLE: &str = "# Title\n\n*a* **b** ~~c~~ `d` [web](https://x.org) [[Note]]\n\n\
+            - one\n  - two\n1. three\n- [ ] four\n- [x] five\n\n> quote\n> > deeper\n\n\
+            ```rust\nfn x() {}\n```\n\n| a | b |\n|:-:|--:|\n| 1 |\n\n---\n\n<div>html</div>\n\n\
+            text ![alt](img/a.png) more ![[b.png|80]] ![x](https://x.org/a.png)\n\n###### small\n";
+        let markdown = |cx: &mut App| -> RenderWidget {
+            let colors = theme::markdown_colors();
+            let preview = cx.new(|_| markdown_gpui::Preview::new("/nowhere".into(), colors));
+            Rc::new(move |source, window, cx| {
+                preview.update(cx, |preview, cx| preview.render_block(source, window, cx))
+            })
+        };
+        let (editor, cx) = file_with_widgets(Some("a.md"), SAMPLE, markdown, cx);
+        move_cursor(&editor, SAMPLE.len(), cx);
+        cx.run_until_parked();
+        let widgets = editor.read_with(cx, |editor, _| {
+            let layout = editor.layout.as_ref().expect("laid out");
+            layout
+                .lines
+                .iter()
+                .filter(|line| line.widget)
+                .map(|line| line.line_height)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(widgets.len(), 3, "the code block, the table, the images");
+        let row = editor.read_with(cx, |editor, _| {
+            editor.layout.as_ref().unwrap().key.line_height
+        });
+        for height in widgets {
+            assert!(
+                height > row,
+                "measured, not the one-row placeholder: {height:?}"
+            );
+        }
     }
 
     #[gpui::test]
