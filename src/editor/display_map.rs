@@ -233,7 +233,9 @@ impl DisplayMap {
                 && text.is_char_boundary(range.end)
                 && !text[range.clone()].contains('\n');
             debug_assert!(valid, "bad replacement {range:?}");
-            end = end.max(range.end);
+            if valid {
+                end = range.end;
+            }
             valid
         });
 
