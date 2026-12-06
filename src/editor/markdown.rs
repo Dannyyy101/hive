@@ -4,7 +4,9 @@ use markdown_gpui::live::{self, NodeKind};
 
 use std::ops::Range;
 
-use super::decoration::{DecoratedNode, Decorations, Decorator, Link, LinkKind, Marker, Style};
+use super::decoration::{
+    Checkbox, DecoratedNode, Decorations, Decorator, Link, LinkKind, Marker, Style,
+};
 
 pub struct Markdown;
 
@@ -32,6 +34,10 @@ impl Decorator for Markdown {
                         node.open_range
                     },
                     widget: node.widget,
+                    checkbox: node.checkbox.map(|checkbox| Checkbox {
+                        toggled: checkbox.toggled(),
+                        range: checkbox.range,
+                    }),
                     styles,
                     markers: node
                         .markers
@@ -198,5 +204,19 @@ mod tests {
             !map.lines()[2].widget,
             "the cursor in the indent opens the code block"
         );
+    }
+
+    #[test]
+    fn a_task_shows_a_box_that_toggles() {
+        let text = "- [ ] task";
+        let decorations = Markdown.decorate(text);
+        let map = DisplayMap::decorated(text, None, &decorations, &[]);
+        assert_eq!(map.lines()[0].text, "☐ task");
+        let checkbox = decorations
+            .nodes
+            .iter()
+            .find_map(|node| node.checkbox.clone())
+            .expect("a checkbox");
+        assert_eq!((checkbox.range, checkbox.toggled), (2..5, "[x]"));
     }
 }

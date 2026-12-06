@@ -46,6 +46,16 @@ pub struct DecoratedNode {
     /// While closed, the node's lines are shown as one widget. Its range
     /// then covers whole lines, and it is never nested in another widget.
     pub widget: bool,
+    /// A box drawn by one of the markers that toggles when clicked.
+    pub checkbox: Option<Checkbox>,
+}
+
+/// A task's checkbox: a click on it while its node is closed replaces
+/// `range` (the marker showing the box) with `toggled`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkbox {
+    pub range: Range<usize>,
+    pub toggled: &'static str,
 }
 
 /// Where a link leads, as written in the source; the app resolves it.

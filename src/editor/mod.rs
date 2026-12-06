@@ -29,7 +29,7 @@ use gpui::{
 
 pub use self::decoration::{Link, LinkKind, RenderWidget};
 use self::{
-    decoration::{Decorations, Decorator},
+    decoration::{Checkbox, Decorations, Decorator},
     element::EditorElement,
     layout::{ShapeCache, ShapeKey, ShapeStyle, TextLayout},
     markdown::Markdown,
@@ -754,6 +754,12 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle);
+        if !event.modifiers.secondary()
+            && !event.modifiers.shift
+            && let Some(checkbox) = self.checkbox_at(event.position, window)
+        {
+            return self.toggle(checkbox, cx);
+        }
         let offset = self.offset_for_mouse(event.position, window);
         // Cmd/Ctrl+click follows a link; a plain click places the cursor.
         if event.modifiers.secondary()
@@ -764,6 +770,40 @@ impl Editor {
         }
         self.is_selecting = true;
         self.change(cx, |buffer| buffer.move_to(offset, event.modifiers.shift));
+    }
+
+    /// The checkbox of a closed node shown at `position`, in window
+    /// coordinates.
+    fn checkbox_at(&mut self, position: Point<Pixels>, window: &mut Window) -> Option<Checkbox> {
+        let layout = self.layout(window)?;
+        let position = layout.window_to_content(position);
+        self.decorations
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(ix, _)| layout.key.open.binary_search(ix).is_err())
+            .filter_map(|(_, node)| node.checkbox.as_ref())
+            .find(|checkbox| {
+                let start = layout.position_for_offset(checkbox.range.start);
+                let end = layout.position_for_offset(checkbox.range.end);
+                let bottom = start.y + layout.row_height_for_offset(checkbox.range.start);
+                start.y == end.y
+                    && (start.x..end.x).contains(&position.x)
+                    && (start.y..bottom).contains(&position.y)
+            })
+            .cloned()
+    }
+
+    /// Ticks or unticks a checkbox, as an undo step of its own. The cursor
+    /// stays where it is, so the item stays closed.
+    fn toggle(&mut self, checkbox: Checkbox, cx: &mut Context<Self>) {
+        self.document.buffer.replace_ranges(
+            vec![(checkbox.range, checkbox.toggled.to_string())],
+            AfterReplace::KeepSelection,
+        );
+        self.goal_x = None;
+        self.refresh_matches(cx);
+        cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -1417,6 +1457,39 @@ mod tests {
         assert_eq!(cursor(&editor, cx), target);
         assert!(widget_line(&editor, 0, cx).is_some(), "the block closed");
         assert_eq!(window_position(&editor, target, cx), before);
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_checkbox_toggles_it(cx: &mut TestAppContext) {
+        let task = "- [ ] task\n\nend";
+        let (editor, cx) = file_with(Some("note.md"), task, cx);
+        move_cursor(&editor, task.len(), cx);
+        cx.run_until_parked();
+        assert_eq!(shown_line(&editor, 0, cx), "☐ task");
+
+        let on_box = window_position(&editor, "- ".len(), cx);
+        cx.simulate_click(on_box, gpui::Modifiers::none());
+        assert_eq!(text(&editor, cx), "- [x] task\n\nend");
+        assert_eq!(cursor(&editor, cx), task.len(), "the cursor stayed");
+        assert_eq!(shown_line(&editor, 0, cx), "☑ task");
+
+        cx.simulate_click(on_box, gpui::Modifiers::none());
+        assert_eq!(text(&editor, cx), task, "unticked");
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(text(&editor, cx), "- [x] task\n\nend", "one undo step each");
+
+        let on_text = window_position(&editor, task.find("task").expect("in text"), cx);
+        cx.simulate_click(on_text, gpui::Modifiers::none());
+        assert_eq!(
+            text(&editor, cx),
+            "- [x] task\n\nend",
+            "the text isn't the box"
+        );
+        assert_eq!(
+            shown_line(&editor, 0, cx),
+            "- [x] task",
+            "it opened the item"
+        );
     }
 
     #[gpui::test]
